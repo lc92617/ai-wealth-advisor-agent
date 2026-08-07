@@ -9,10 +9,15 @@ services:
     ports:
       - "8002:8002"
     environment:
-      - DASHSCOPE_API_KEY=${DASHSCOPE_API_KEY}
+      - LLM_API_KEY=${LLM_API_KEY:-${DASHSCOPE_API_KEY:-}}
+      - DASHSCOPE_API_KEY=${DASHSCOPE_API_KEY:-}
+      - LLM_BASE_URL=${LLM_BASE_URL:-https://dashscope.aliyuncs.com/compatible-mode/v1}
+      - LLM_MODEL_NAME=${LLM_MODEL_NAME:-Qwen-Turbo-2025-04-28}
+      - LLM_TEMPERATURE=${LLM_TEMPERATURE:-0.3}
+      - LLM_TIMEOUT=${LLM_TIMEOUT:-120}
       - JWT_SECRET_KEY=${JWT_SECRET_KEY:-}
       - API_KEYS=${API_KEYS:-}
-      - CORS_ORIGINS=${CORS_ORIGINS:-http://localhost:5173,http://localhost:3000}
+      - CORS_ORIGINS=${CORS_ORIGINS:-http://localhost:5173,http://localhost:3000,http://localhost/wealth-advisor}
       - RATE_LIMIT_PER_MINUTE=${RATE_LIMIT_PER_MINUTE:-30}
       - REQUEST_TIMEOUT=${REQUEST_TIMEOUT:-300}
       - DEBUG=${DEBUG:-false}

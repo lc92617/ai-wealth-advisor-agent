@@ -214,6 +214,7 @@ DECISION_PROMPT = """你是一个投资决策委员会主席，请评估以下�
 
 REPORT_PROMPT = """你是一个专业的投资研究报告撰写人，请根据以下信息生成一份完整的投资研究报告：
 
+报告日期: {current_date}
 研究主题: {research_topic}
 行业焦点: {industry_focus}
 时间范围: {time_horizon}
@@ -435,6 +436,7 @@ def report_generation(state: ResearchAgentState) -> ResearchAgentState:
         
         # 构建输入
         input_data = {
+            "current_date": datetime.now().strftime("%Y年%m月%d日"),
             "research_topic": state["research_topic"],
             "industry_focus": state["industry_focus"],
             "time_horizon": state["time_horizon"],
@@ -588,7 +590,8 @@ def run_research_agent_stream(topic: str, industry: str, horizon: str):
             # 推送阶段完成和概要数据
             summary = ""
             if stage_key == "perception" and state.get("perception_data"):
-                summary = f"完成数据收集，识别了{len(str(state['perception_data']).split('\\n'))}条市场信息"
+                info_count = len(str(state['perception_data']).split('\n'))
+                summary = f"完成数据收集，识别了{info_count}条市场信息"
             elif stage_key == "modeling" and state.get("world_model"):
                 summary = "完成行业模型构建"
             elif stage_key == "reasoning" and state.get("reasoning_plans"):

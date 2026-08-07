@@ -16,9 +16,11 @@ sys.path.insert(0, os.path.join(BASE_DIR, "03-投顾AI助手（混合式）"))
 @pytest.fixture
 def mock_dashscope_api_key(monkeypatch):
     """
-    设置模拟的DASHSCOPE_API_KEY环境变量
+    设置模拟的LLM API Key环境变量
+    （同时设置新旧变量名，确保向后兼容）
     :param monkeypatch: pytest内置fixture
     """
+    monkeypatch.setenv("LLM_API_KEY", "sk-test-mock-api-key-123456")
     monkeypatch.setenv("DASHSCOPE_API_KEY", "sk-test-mock-api-key-123456")
 
 

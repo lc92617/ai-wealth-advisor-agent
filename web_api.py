@@ -943,7 +943,7 @@ async def research_stream(
 
             def producer():
                 try:
-                    for event in gen():
+                    for event in gen:
                         if stop_event.is_set():
                             break
                         asyncio.run_coroutine_threadsafe(queue.put(("data", event)), loop)

@@ -1,4 +1,5 @@
-const API_BASE = '/api/v1'
+// 自动适配 Vite base 路径，生产环境下为 /wealth-advisor/api/v1
+export const API_BASE = `${import.meta.env.BASE_URL}api/v1`
 const DEFAULT_TIMEOUT = 120000 // 默认请求超时 120秒
 
 // ========== 认证管理 ==========
@@ -320,7 +321,7 @@ export async function researchStream(
 
 /** 加载历史对话线程的消息列表 */
 export async function loadThreadMessages(threadId: string): Promise<Array<{ role: string; content: string }>> {
-  const res = await fetchWithTimeout(`/api/v1/conversations/${threadId}`)
+  const res = await fetchWithTimeout(`${API_BASE}/conversations/${threadId}`)
   if (!res.ok) {
     throw new Error(`HTTP ${res.status}`)
   }

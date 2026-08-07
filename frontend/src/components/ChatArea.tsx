@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { Cpu, CheckCircle2, Loader2, Circle, ClipboardList, Search, Lightbulb, Users, ArrowUpRight } from 'lucide-react'
 import { useChatStore } from '../store'
+import { API_BASE } from '../api'
 import MessageBubble from './MessageBubble'
 import RiskQuestionnaire from './RiskQuestionnaire'
 import { MessageSkeleton } from './Skeleton'
@@ -83,7 +84,7 @@ export default function ChatArea({ researchIndustry, researchHorizon, onIndustry
   // 加载客户画像
   useEffect(() => {
     if (activeTab === 'wealth-advisor') {
-      fetch(`/api/v1/customers/${customerId}`)
+      fetch(`${API_BASE}/customers/${customerId}`)
         .then((r) => r.ok ? r.json() : null)
         .then(setCustomerProfile)
         .catch(() => setCustomerProfile(null))

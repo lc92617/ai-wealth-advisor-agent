@@ -1,5 +1,6 @@
 import { useState, useEffect } from 'react'
 import { X, MessageSquare, Clock, Trash2, ChevronRight } from 'lucide-react'
+import { API_BASE } from '../api'
 
 interface ThreadSummary {
   thread_id: string
@@ -38,7 +39,7 @@ export default function ConversationHistory({ isOpen, onClose, onSelectThread }:
     setLoading(true)
     setError('')
     try {
-      const res = await fetch('/api/v1/conversations')
+      const res = await fetch(`${API_BASE}/conversations`)
       if (res.ok) {
         const data = await res.json()
         setThreads(data)
@@ -56,7 +57,7 @@ export default function ConversationHistory({ isOpen, onClose, onSelectThread }:
   const handleDelete = async (e: React.MouseEvent, threadId: string) => {
     e.stopPropagation() // 阻止触发 onSelectThread
     try {
-      const res = await fetch(`/api/v1/conversations/${threadId}`, { method: 'DELETE' })
+      const res = await fetch(`${API_BASE}/conversations/${threadId}`, { method: 'DELETE' })
       if (res.ok) {
         setThreads((prev) => prev.filter((t) => t.thread_id !== threadId))
       }
