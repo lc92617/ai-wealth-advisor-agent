@@ -35,6 +35,7 @@ function loadPersistedState() {
       apiKey: data.apiKey || '',
       threadId: data.threadId || crypto.randomUUID(),
       theme: data.theme || 'light',
+      authUser: data.authUser || null,
     }
   } catch { return {} }
 }

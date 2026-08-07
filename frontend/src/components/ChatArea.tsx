@@ -1,17 +1,10 @@
 import { useEffect, useRef, useState } from 'react'
-import { Cpu, CheckCircle2, Loader2, Circle, ClipboardList, Search, Lightbulb, Users, ArrowUpRight } from 'lucide-react'
+import { CheckCircle2, Loader2, Circle, ClipboardList, Search, Lightbulb, Users, ArrowUpRight } from 'lucide-react'
 import { useChatStore } from '../store'
 import { API_BASE } from '../api'
 import MessageBubble from './MessageBubble'
 import RiskQuestionnaire from './RiskQuestionnaire'
 import { MessageSkeleton } from './Skeleton'
-
-const loadingMessages = [
-  '正在思考中...',
-  '正在查询相关知识...',
-  '正在生成回答...',
-  '请稍候，AI正在处理...',
-]
 
 /** 各Tab的快捷提问示例 */
 const examplePrompts: Record<string, string[]> = {
@@ -76,7 +69,6 @@ const SCENE_GUIDES = {
 export default function ChatArea({ researchIndustry, researchHorizon, onIndustryChange, onHorizonChange, onRegenerate, onSendPrompt }: Props) {
   const { messages, isLoading, isStreaming, researchStages, activeTab, customerId } = useChatStore()
   const bottomRef = useRef<HTMLDivElement>(null)
-  const [loadingText, setLoadingText] = useState(loadingMessages[0])
   const [showQuestionnaire, setShowQuestionnaire] = useState(false)
   /** 客户画像摘要 */
   const [customerProfile, setCustomerProfile] = useState<Record<string, any> | null>(null)
@@ -95,27 +87,12 @@ export default function ChatArea({ researchIndustry, researchHorizon, onIndustry
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' })
   }, [messages, isLoading, researchStages])
 
-  useEffect(() => {
-    if (!isLoading && !isStreaming) {
-      setLoadingText(loadingMessages[0])
-      return
-    }
-    let idx = 0
-    const timer = setInterval(() => {
-      idx = (idx + 1) % loadingMessages.length
-      setLoadingText(loadingMessages[idx])
-    }, 4000)
-    return () => clearInterval(timer)
-  }, [isLoading, isStreaming])
-
   const guide = SCENE_GUIDES[activeTab]
   const GuideIcon = guide.icon
   const industries = ['综合', '新能源', '人工智能', '消费', '医药', '半导体', '金融科技', '高端制造']
   const horizons = ['短期', '中期', '长期']
 
   const lastMsgIndex = messages.length - 1
-  // 最后一条AI消息才显示重新生成按钮
-  const lastAssistantIdx = [...messages].reverse().findIndex((m) => m.role === 'assistant')
 
   return (
     <div className="chat-scroll flex-1 overflow-y-auto">

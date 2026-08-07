@@ -20,12 +20,12 @@ const ALL_STAGES: ResearchStage[] = [
 
 export default function App() {
   const {
-    activeTab, customerId, apiKey, threadId, messages,
+    activeTab, customerId, apiKey, threadId,
     addMessage, setLoading, setStreaming,
     setResearchStages, updateResearchStage,
     removeLastAssistantMessage, setActiveTab,
     toasts, addToast, removeToast,
-    authUser, setAuthUser,
+    setAuthUser,
   } = useChatStore()
   const abortRef = useRef<AbortController | null>(null)
   const [researchIndustry, setResearchIndustry] = useState('综合')
