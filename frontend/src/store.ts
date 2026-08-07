@@ -5,6 +5,19 @@ import type { AuthUser } from './api'
 export type TabType = 'fund-qa' | 'research' | 'wealth-advisor'
 export type ThemeType = 'light' | 'dark'
 
+/** 生成 UUID，兼容非安全上下文（HTTP）下 crypto.randomUUID 不可用的情况 */
+function uuid(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID()
+  }
+  // RFC4122 v4 回退方案
+  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
+    const r = (Math.random() * 16) | 0
+    const v = c === 'x' ? r : (r & 0x3) | 0x8
+    return v.toString(16)
+  })
+}
+
 export interface Message {
   id: string
   role: 'user' | 'assistant'
@@ -33,7 +46,7 @@ function loadPersistedState() {
       activeTab: data.activeTab || 'fund-qa',
       customerId: data.customerId || 'customer1',
       apiKey: data.apiKey || '',
-      threadId: data.threadId || crypto.randomUUID(),
+      threadId: data.threadId || uuid(),
       theme: data.theme || 'light',
       authUser: data.authUser || null,
     }
@@ -107,12 +120,12 @@ export const useChatStore = create<ChatStore>((set, get) => {
     apiKey: persisted.apiKey || '',
     researchStages: [],
     isStreaming: false,
-    threadId: persisted.threadId || crypto.randomUUID(),
+    threadId: persisted.threadId || uuid(),
     theme: (persisted.theme as ThemeType) || 'light',
     authUser: (persisted.authUser as AuthUser) || null,
     toasts: [],
     tabMessages: { 'fund-qa': persisted.messages || [], 'research': [], 'wealth-advisor': [] },
-    tabThreadIds: { 'fund-qa': persisted.threadId || crypto.randomUUID(), 'research': crypto.randomUUID(), 'wealth-advisor': crypto.randomUUID() },
+    tabThreadIds: { 'fund-qa': persisted.threadId || uuid(), 'research': uuid(), 'wealth-advisor': uuid() },
 
     addMessage: (message) =>
       set((state) => {
@@ -133,7 +146,7 @@ export const useChatStore = create<ChatStore>((set, get) => {
         activeTab: tab,
         messages: newTabMessages[tab] || [],
         researchStages: [] as ResearchStage[],
-        threadId: newTabThreadIds[tab] || crypto.randomUUID(),
+        threadId: newTabThreadIds[tab] || uuid(),
         tabMessages: newTabMessages,
         tabThreadIds: newTabThreadIds,
       }
@@ -159,7 +172,7 @@ export const useChatStore = create<ChatStore>((set, get) => {
     },
 
     newThread: () => {
-      const next = { threadId: crypto.randomUUID(), messages: [] as Message[], researchStages: [] as ResearchStage[] }
+      const next = { threadId: uuid(), messages: [] as Message[], researchStages: [] as ResearchStage[] }
       set(next)
       persist({ ...get(), ...next })
     },
