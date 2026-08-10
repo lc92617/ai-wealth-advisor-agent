@@ -1,6 +1,6 @@
 // 自动适配 Vite base 路径，生产环境下为 /wealth-advisor/api/v1
 export const API_BASE = `${import.meta.env.BASE_URL}api/v1`
-const DEFAULT_TIMEOUT = 120000 // 默认请求超时 120秒
+const DEFAULT_TIMEOUT = 600000 // 默认请求超时 600秒（10分钟），与后端request_timeout对齐
 
 // ========== 认证管理 ==========
 
@@ -279,43 +279,54 @@ export async function researchStream(
   }
   const url = `${API_BASE}/research/stream?${params}`
 
-  const response = await fetch(url, { headers, signal })
-  if (!response.ok) {
-    throw new Error(`HTTP ${response.status}`)
+  // 10分钟超时控制（流式连接需要较长时间）
+  const controller = new AbortController()
+  const timeoutId = setTimeout(() => controller.abort(new Error('请求超时')), DEFAULT_TIMEOUT)
+  if (signal) {
+    signal.addEventListener('abort', () => controller.abort(signal.reason))
   }
 
-  const reader = response.body?.getReader()
-  if (!reader) throw new Error('无法读取流数据')
+  try {
+    const response = await fetch(url, { headers, signal: controller.signal })
+    if (!response.ok) {
+      throw new Error(`HTTP ${response.status}`)
+    }
 
-  const decoder = new TextDecoder()
-  let buffer = ''
+    const reader = response.body?.getReader()
+    if (!reader) throw new Error('无法读取流数据')
 
-  while (true) {
-    const { done, value } = await reader.read()
-    if (done) break
-    if (signal?.aborted) break
+    const decoder = new TextDecoder()
+    let buffer = ''
 
-    buffer += decoder.decode(value, { stream: true })
-    const lines = buffer.split('\n')
-    buffer = lines.pop() || ''
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      if (controller.signal.aborted) break
 
-    for (const line of lines) {
-      if (!line.startsWith('data: ')) continue
-      try {
-        const event = JSON.parse(line.slice(6))
-        if (event.event === 'stage_start') {
-          onStage?.(event.stage, event.name, event.message)
-        } else if (event.event === 'stage_done') {
-          onStageDone?.(event.stage, event.name, event.summary)
-        } else if (event.event === 'complete') {
-          onComplete?.(event.report)
-        } else if (event.error) {
-          onError?.(event.error)
+      buffer += decoder.decode(value, { stream: true })
+      const lines = buffer.split('\n')
+      buffer = lines.pop() || ''
+
+      for (const line of lines) {
+        if (!line.startsWith('data: ')) continue
+        try {
+          const event = JSON.parse(line.slice(6))
+          if (event.event === 'stage_start') {
+            onStage?.(event.stage, event.name, event.message)
+          } else if (event.event === 'stage_done') {
+            onStageDone?.(event.stage, event.name, event.summary)
+          } else if (event.event === 'complete') {
+            onComplete?.(event.report)
+          } else if (event.error) {
+            onError?.(event.error)
+          }
+        } catch {
+          // 忽略解析错误
         }
-      } catch {
-        // 忽略解析错误
       }
     }
+  } finally {
+    clearTimeout(timeoutId)
   }
 }
 

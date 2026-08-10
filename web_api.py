@@ -62,7 +62,7 @@ class Settings(BaseSettings):
     rate_limit_per_minute: int = 30
 
     # 请求超时（秒）- 投研分析5阶段LLM调用需要较长时间
-    request_timeout: int = 300
+    request_timeout: int = 600
 
     # 日志配置
     log_file: str = "logs/app.log"
