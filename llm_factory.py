@@ -8,7 +8,7 @@
     LLM_BASE_URL       - API基础URL（默认：千问兼容模式地址）
     LLM_MODEL_NAME     - 模型名称（默认：Qwen-Turbo-2025-04-28）
     LLM_TEMPERATURE    - 采样温度（默认：0.3）
-    LLM_TIMEOUT        - 请求超时秒数（默认：120）
+    LLM_TIMEOUT        - 请求超时秒数（默认：600）
 
 常见提供商配置示例：
 
@@ -68,7 +68,7 @@ def get_llm(model_name: str = None) -> BaseChatModel:
     base_url = os.getenv('LLM_BASE_URL', 'https://dashscope.aliyuncs.com/compatible-mode/v1')
     resolved_model = model_name or os.getenv('LLM_MODEL_NAME', 'Qwen-Turbo-2025-04-28')
     temperature = float(os.getenv('LLM_TEMPERATURE', '0.3'))
-    timeout = int(os.getenv('LLM_TIMEOUT', '120'))
+    timeout = int(os.getenv('LLM_TIMEOUT', '600'))
 
     _llm_instance = ChatOpenAI(
         model=resolved_model,

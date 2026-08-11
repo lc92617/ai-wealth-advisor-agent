@@ -677,13 +677,13 @@ async def wealth_advisor(request: WealthAdvisorRequest, api_key: str = Depends(v
         if result.get("error"):
             return WealthAdvisorResponse(
                 query=request.query,
-                response=result.get("final_response", "处理失败"),
-                processing_mode=result.get("processing_mode", "未知"),
+                response=result.get("final_response") or "处理失败",
+                processing_mode=result.get("processing_mode") or "未知",
                 error=result["error"]
             )
 
-        response_text = result.get("final_response", "未生成响应")
-        mode = result.get("processing_mode", "未知")
+        response_text = result.get("final_response") or "未生成响应"
+        mode = result.get("processing_mode") or "未知"
         # 持久化对话记录
         thread_id = request.thread_id or f"wealth-{datetime.now().strftime('%Y%m%d%H%M%S')}"
         db.save_conversation(thread_id=thread_id, role="user", content=request.query,
