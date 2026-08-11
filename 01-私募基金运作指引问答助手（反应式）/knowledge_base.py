@@ -289,7 +289,11 @@ class KnowledgeBase:
             ).ratio()
 
             # 综合得分：关键词70% + 语义30%
-            combined = kw_score * 0.7 + text_sim * 100 * 0.3
+            # 文本降级模式下，无关键词匹配时仅靠字符相似度不可靠，置零以避免误匹配
+            if kw_score == 0:
+                combined = 0.0
+            else:
+                combined = kw_score * 0.7 + text_sim * 100 * 0.3
 
             results.append({
                 **doc,

@@ -28,6 +28,13 @@ passlib[bcrypt]>=1.7.4
 # 环境变量加载
 python-dotenv>=1.0.0
 
+# HTTP 客户端（MCP 工具集成）
+requests>=2.28.0
+
+# 限流依赖
+slowapi==0.1.9
+limits==3.3.1
+
 # CORS支持
 # (fastapi内置，无需额外安装)
 

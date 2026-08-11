@@ -30,6 +30,9 @@ from difflib import SequenceMatcher
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from llm_factory import get_llm, is_llm_available
 
+# MCP 工具集成（可选，缺失时自动降级）
+from mcp_client import McpClient
+
 # 配置日志
 logger = logging.getLogger(__name__)
 
@@ -48,6 +51,9 @@ class FundQAAssistant:
         self.special_handlers = self._initialize_special_handlers()
         self._query_cache: Dict[str, str] = {}
         self._cache_size = cache_size
+
+        # MCP 集成客户端（关键词路由 + 多工具聚合 + 异常降级）
+        self.mcp = McpClient()
 
     def _initialize_rules_db(self) -> List[Dict[str, Any]]:
         """初始化22条私募基金规则数据库"""
@@ -320,6 +326,7 @@ class FundQAAssistant:
 
         # 检查缓存
         if self._cache_size > 0 and query in self._query_cache:
+            logger.debug("[流程] 命中缓存，直接返回: %s", query[:30])
             return self._query_cache[query]
 
         # 步骤1: 关键词匹配和权重计算
@@ -333,9 +340,16 @@ class FundQAAssistant:
 
         # 步骤4: 选择最佳匹配规则
         best_rule_id, best_score = self._select_best_match(combined_scores)
+        logger.debug(
+            "[流程] query=%s | best_rule=%s | best_score=%.4f | kw_max=%.1f",
+            query[:30], best_rule_id, best_score,
+            max(keyword_scores.values()) if keyword_scores else 0,
+        )
 
         # 步骤5: 特殊处理器处理（通过 rule_id → handler_name 映射表路由）
-        if best_score > 0:
+        # 阈值 0.3：无关键词命中时 combined = semantic*0.3 < 0.3，会跳过规则走 MCP/RAG
+        #           有关键词命中时 combined >= 0.7，正常走规则
+        if best_score >= 0.3:
             rule = self._get_rule_by_id(best_rule_id)
             if rule:
                 # rule_id 到 handler 名称的映射表（修复：原代码 handler_name 构造错误导致永远无法匹配）
@@ -386,6 +400,23 @@ class FundQAAssistant:
             logger.debug("RAG知识库未安装，跳过语义检索")
         except Exception as e:
             logger.debug("RAG知识库检索跳过: %s", str(e))
+
+        # 步骤6.5: MCP 增强检索（规则匹配不足且RAG也无结果时，尝试外部数据源）
+        logger.debug("[流程] 到达步骤6.5 MCP | mcp.available=%s", self.mcp.available)
+        if self.mcp.available:
+            try:
+                mcp_context = self.mcp.auto_search(query)
+                logger.debug("[流程] MCP auto_search 返回: %s", "有数据" if mcp_context else "无数据")
+                if mcp_context:
+                    rule = self._get_rule_by_id(best_rule_id) if best_rule_id else None
+                    category = rule['category'] if rule and 'category' in rule else '实时数据'
+                    result = self._generate_mcp_enhanced_response(query, mcp_context, rule)
+                    if f"【{category}】" not in result:
+                        result = f"【{category}】{result}"
+                    self._save_to_cache(query, result)
+                    return result
+            except Exception as e:
+                logger.debug("MCP增强检索跳过（降级到LLM兜底）: %s", str(e))
 
         # 步骤7: LLM增强回答（当匹配度不高时）
         rule = self._get_rule_by_id(best_rule_id) if best_rule_id else None
@@ -545,6 +576,62 @@ class FundQAAssistant:
         except Exception as e:
             logger.error(f"LLM通用回答生成失败: {str(e)}")
             return f"抱歉，处理您的问题时出现错误：{str(e)}"
+
+    # ========== MCP 增强回答生成 ==========
+
+    def _generate_mcp_enhanced_response(
+        self, query: str, mcp_context: str, rule: Optional[Dict[str, Any]] = None
+    ) -> str:
+        """
+        结合 MCP 实时数据和规则知识，由 LLM 融合生成增强回答
+        :param query: 用户查询
+        :param mcp_context: MCP 检索到的上下文数据
+        :param rule: 最佳匹配的规则（可选，用于补充法规知识）
+        :return: LLM 融合后的自然语言回答
+        """
+        try:
+            llm = get_llm()
+        except ValueError:
+            # LLM 不可用时，直接返回 MCP 原始数据
+            return f"📊 **实时数据参考**：\n\n{mcp_context}\n\n💡 *以上数据来自外部实时数据源。*"
+
+        # 构造规则知识片段（若有）
+        rule_knowledge = "无相关法规知识"
+        if rule:
+            rule_knowledge = (
+                f"分类：{rule.get('category', '未知')}\n"
+                f"问题：{rule.get('question', '')}\n"
+                f"答案：{rule.get('answer', '')}"
+            )
+
+        prompt = ChatPromptTemplate.from_template(
+            "你是一位专业的金融投资顾问助手。请根据以下信息，用自然、专业的语言回答用户的问题。\n\n"
+            "## 用户问题\n{query}\n\n"
+            "## 外部实时数据（来自MCP工具检索）\n{mcp_context}\n\n"
+            "## 相关法规知识\n{rule_knowledge}\n\n"
+            "## 回答要求\n"
+            "1. 将外部实时数据与法规知识融合，给出连贯、自然的回答\n"
+            "2. 如果实时数据中包含具体数字、行情或资讯，请准确引用并适当解读\n"
+            "3. 如果数据与法规知识相关联，请指出关联性\n"
+            "4. 回答要简洁专业，避免冗余\n"
+            "5. 如果数据不足以完全回答问题，请诚实说明并给出已有信息\n"
+            "6. 不要编造数据，只使用上述提供的信息\n\n"
+            "请直接给出回答："
+        )
+        chain = prompt | llm | StrOutputParser()
+        try:
+            answer = chain.invoke({
+                "query": query,
+                "mcp_context": mcp_context,
+                "rule_knowledge": rule_knowledge,
+            })
+            # 附带数据来源标注
+            answer += "\n\n📡 *本回答融合了外部实时数据源信息。*"
+            return answer
+        except Exception as e:
+            logger.error("MCP增强回答生成失败: %s", str(e))
+            # 降级：直接返回 MCP 原始数据
+            return f"📊 **实时数据参考**：\n\n{mcp_context}\n\n💡 *LLM融合失败，以上为原始数据。*"
 
     # ========== 特殊处理器实现 ==========
 
