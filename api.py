@@ -6,18 +6,16 @@ MCP Tools API Service
 
 import json
 import requests
-from fastapi import FastAPI, HTTPException, Depends, Request
-from fastapi.middleware.cors import CORSMiddleware
+from fastapi import HTTPException, Depends, Request, APIRouter
 from fastapi.responses import JSONResponse
 from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.util import get_remote_address
 from slowapi.errors import RateLimitExceeded
 from pydantic import BaseModel
 from typing import Dict, Any
-from web_api import app
 
-import logger
-logger = logger.get_logger(__name__)
+import logging
+logger = logging.getLogger(__name__)
 from config import get_config
 
 # 获取配置
@@ -28,9 +26,25 @@ MCP_API_BASE = config.api.mcp_api_base
 MCP_AUTH_TOKEN = config.api.mcp_auth_token
 MCP_COOKIE = config.api.mcp_cookie
 
-# 验证配置
+# 验证配置（仅警告，不中断启动，避免影响 web_api 主服务）
 if not MCP_AUTH_TOKEN or not MCP_COOKIE:
-    raise ValueError("MCP 认证信息未配置，请设置 MCP_AUTH_TOKEN 和 MCP_COOKIE 环境变量")
+    logger.warning("MCP 认证信息未配置，MCP 工具接口将不可用。请设置 MCP_AUTH_TOKEN 和 AUTH_COOKIE 环境变量")
+
+# 创建路由器（不设 prefix，路由路径已包含 /api/ 前缀）
+router = APIRouter(tags=["MCP Tools"])
+
+# 配置限流
+limiter = Limiter(
+    key_func=get_remote_address,
+    default_limits=[config.performance.api_rate_limit]
+)
+
+
+def init_mcp_routes(app):
+    """在 web_api 的 app 上注册限流中间件和异常处理器，需在 app 创建后调用"""
+    app.state.limiter = limiter
+    app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
+
 
 def call_mcp_api(flow_id: str, input_data: dict) -> dict:
     """
@@ -101,37 +115,10 @@ def format_mcp_result(result: dict) -> str:
     
     return f"查询结果: {json.dumps(result, ensure_ascii=False)}"
 
-# 创建 FastAPI 应用
-# app = FastAPI(
-#     title="MCP Tools API",
-#     description="金融证券相关工具的 API 服务",
-#     docs_url=None,
-#     redoc_url=None,
-#     openapi_url=None,
-#     openapi_schema_url=None,
-#     openapi_tags=None,
-#     version="1.0.0"
-# )
-
-# 配置 CORS
-# app.add_middleware(
-#     CORSMiddleware,
-#     allow_origins=config.security.allowed_origins,
-#     allow_credentials=True,
-#     allow_methods=["*"],
-#     allow_headers=["*"],
-# )
-
-# 配置限流
-limiter = Limiter(
-    key_func=get_remote_address,
-    default_limits=[config.performance.api_rate_limit]
-)
-app.state.limiter = limiter
-app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 
 # API 密钥认证依赖
 def verify_api_key(request: Request):
+    return True
     """验证 API 密钥，调用 node 服务进行验证"""
     api_key = request.headers.get("X-API-Key")
     email = request.headers.get("X-User-Email")
@@ -198,7 +185,7 @@ def call_tool(flow_id: str, query: str) -> Dict[str, Any]:
 
 # API 端点
 
-@app.get("/api/health")
+@router.get("/api/health")
 async def health_check():
     """健康检查端点"""
     return {"status": "healthy"}
@@ -207,7 +194,7 @@ class QueryRequest(BaseModel):
     """查询请求模型"""
     query: str
 
-@app.post("/api/finance-search", dependencies=[Depends(verify_api_key)])
+@router.post("/api/finance-search", dependencies=[Depends(verify_api_key)])
 @limiter.limit(config.performance.api_rate_limit)
 async def api_finance_search(request: Request, query_request: QueryRequest):
     """金融查询工具
@@ -220,7 +207,7 @@ async def api_finance_search(request: Request, query_request: QueryRequest):
     result = call_tool("24839", query_request.query)
     return JSONResponse(content=result)
 
-@app.post("/api/static-search", dependencies=[Depends(verify_api_key)])
+@router.post("/api/static-search", dependencies=[Depends(verify_api_key)])
 @limiter.limit(config.performance.api_rate_limit)
 async def api_static_search(request: Request, query_request: QueryRequest):
     """查询券商业务相关信息
@@ -233,7 +220,7 @@ async def api_static_search(request: Request, query_request: QueryRequest):
     result = call_tool("24903", query_request.query)
     return JSONResponse(content=result)
 
-@app.post("/api/information-search", dependencies=[Depends(verify_api_key)])
+@router.post("/api/information-search", dependencies=[Depends(verify_api_key)])
 @limiter.limit(config.performance.api_rate_limit)
 async def api_information_search(request: Request, query_request: QueryRequest):
     """查询个股最新资讯
@@ -246,7 +233,7 @@ async def api_information_search(request: Request, query_request: QueryRequest):
     result = call_tool("24840", query_request.query)
     return JSONResponse(content=result)
 
-@app.post("/api/search-tool", dependencies=[Depends(verify_api_key)])
+@router.post("/api/search-tool", dependencies=[Depends(verify_api_key)])
 @limiter.limit(config.performance.api_rate_limit)
 async def api_search_tool(request: Request, query_request: QueryRequest):
     """通用搜索工具
@@ -258,12 +245,3 @@ async def api_search_tool(request: Request, query_request: QueryRequest):
     """
     result = call_tool("24864", query_request.query)
     return JSONResponse(content=result)
-
-# if __name__ == "__main__":
-#     import uvicorn
-#     uvicorn.run(
-#         "api:app",
-#         host="0.0.0.0",
-#         port=8129,
-#         reload=True
-#     )

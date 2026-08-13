@@ -21,6 +21,9 @@ services:
       - RATE_LIMIT_PER_MINUTE=${RATE_LIMIT_PER_MINUTE:-30}
       - REQUEST_TIMEOUT=${REQUEST_TIMEOUT:-600}
       - DEBUG=${DEBUG:-false}
+      - MCP_API_BASE=${MCP_API_BASE:-}
+      - MCP_AUTH_TOKEN=${MCP_AUTH_TOKEN:-}
+      - AUTH_COOKIE=${AUTH_COOKIE:-}
     volumes:
       - ./logs:/app/logs
       - ./data:/app/data

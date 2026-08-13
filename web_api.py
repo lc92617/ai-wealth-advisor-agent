@@ -72,6 +72,10 @@ class Settings(BaseSettings):
     # LLM配置
     dashscope_api_key: str = ""
 
+    # 私募基金问答助手版本：v2（反应式硬编码流程）/ v3（LangGraph ReAct 自主决策，默认）
+    # 可通过环境变量 FUND_QA_VERSION 覆盖，例如：FUND_QA_VERSION=v2 python web_api.py
+    fund_qa_version: str = "v3"
+
     model_config = {
         "env_file": ".env",
         "env_file_encoding": "utf-8",
@@ -239,6 +243,11 @@ app.add_middleware(
     max_age=3600,
 )
 
+# ========== 加载 MCP 工具接口 ==========
+from api import router as mcp_router, init_mcp_routes
+app.include_router(mcp_router)
+init_mcp_routes(app)
+
 
 # ========== 请求/响应模型 ==========
 
@@ -327,15 +336,42 @@ _fund_qa_assistant = None
 _research_workflow = None
 
 
-def get_fund_qa_assistant():
+def get_fund_qa_assistant(thread_id: Optional[str] = None):
     """
-    获取私募基金问答助手实例（懒加载）
-    :return: FundQAAssistant实例
+    获取私募基金问答助手实例（懒加载，单例）
+
+    通过环境变量 FUND_QA_VERSION（或 settings.fund_qa_version）切换版本：
+        - v3（默认）：基于 LangGraph ReAct，LLM 自主决定调用哪些工具；支持多轮记忆
+        - v2     ：反应式流程（关键词路由 → 知识库 → MCP → LLM 兜底）
+
+    :param thread_id: 会话线程ID。v3 版本会透传给底层 ReAct Agent 用于多轮记忆；
+                     v2 版本忽略该参数（v2 本身不支持 LangGraph checkpointer）。
+
+    两种版本对外暴露统一接口 process_query(query) -> str，上层调用方无需感知。
+
+    示例：
+        FUND_QA_VERSION=v2 python web_api.py
+        FUND_QA_VERSION=v3 python web_api.py   # 默认值
     """
     global _fund_qa_assistant
-    if _fund_qa_assistant is None:
+    if _fund_qa_assistant is not None:
+        return _fund_qa_assistant
+
+    version = (settings.fund_qa_version or "v3").lower().strip()
+
+    if version == "v3":
+        logger.info("[fund-qa] 加载 v3 版本（LangGraph ReAct 自主决策）")
+        from fund_qa_langgraph_v3 import FundQAAssistant as FundQAAssistantV3
+        _fund_qa_assistant = FundQAAssistantV3(thread_id=thread_id)
+    elif version == "v2":
+        logger.info("[fund-qa] 加载 v2 版本（反应式硬编码流程，thread_id 忽略）")
         from fund_qa_langgraph_v2 import FundQAAssistant
         _fund_qa_assistant = FundQAAssistant()
+    else:
+        raise ValueError(
+            f"不支持的 FUND_QA_VERSION={version!r}，仅支持 'v2' 或 'v3'"
+        )
+
     return _fund_qa_assistant
 
 
@@ -537,7 +573,7 @@ async def fund_qa(request: FundQARequest, api_key: str = Depends(verify_api_key)
             except Exception as e:
                 logger.debug("获取对话上下文失败: %s", str(e))
 
-        assistant = get_fund_qa_assistant()
+        assistant = get_fund_qa_assistant(thread_id=request.thread_id)
         # 构建带上下文的查询
         if context_messages:
             context_str = "\n".join([f"[{r}]: {c[:200]}" for r, c in context_messages])
@@ -824,16 +860,21 @@ async def wealth_advisor_legacy(request: WealthAdvisorRequest, api_key: str = De
 # ========== SSE流式输出端点 ==========
 
 @app.get("/api/v1/fund-qa/stream", tags=["私募基金问答（流式）"])
-async def fund_qa_stream(query: str, api_key: str = Depends(verify_api_key)):
+async def fund_qa_stream(
+    query: str,
+    thread_id: Optional[str] = None,
+    api_key: str = Depends(verify_api_key)
+):
     """
     私募基金问答流式接口（SSE）
     逐步返回回答内容，改善用户体验
+    传入 thread_id 可启用多轮对话记忆（仅 v3 生效）
     """
     from fastapi.responses import StreamingResponse
 
     async def generate():
         try:
-            assistant = get_fund_qa_assistant()
+            assistant = get_fund_qa_assistant(thread_id=thread_id)
             answer = await asyncio.to_thread(assistant.process_query, query)
             # 模拟流式输出：按段落逐步发送
             paragraphs = answer.split('\n\n')

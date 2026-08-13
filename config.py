@@ -21,6 +21,13 @@ class ApiConfig(BaseModel):
     mcp_auth_token: str = Field(default="", description="MCP 认证 Token")
     mcp_cookie: str = Field(default="", description="MCP 认证 Cookie")
 
+    # 东方财富妙想 MCP（独立模块，主要走环境变量 EM_API_KEY）
+    eastmoney_mcp_url: str = Field(
+        default="https://mxapi.eastmoney.com/mxds/mcp",
+        description="东方财富 MCP Server URL",
+    )
+    eastmoney_mcp_api_key: str = Field(default="", description="东方财富 MCP API Key")
+
 
 class Config(BaseSettings):
     performance: PerformanceConfig = Field(default_factory=PerformanceConfig)
@@ -51,7 +58,12 @@ def load_config() -> Config:
         config.api.mcp_auth_token = os.getenv("MCP_AUTH_TOKEN")
     if os.getenv("AUTH_COOKIE"):
         config.api.mcp_cookie = os.getenv("AUTH_COOKIE")
-    
+
+    if os.getenv("EM_MCP_URL"):
+        config.api.eastmoney_mcp_url = os.getenv("EM_MCP_URL")
+    if os.getenv("EM_API_KEY"):
+        config.api.eastmoney_mcp_api_key = os.getenv("EM_API_KEY")
+
     return config
 
 

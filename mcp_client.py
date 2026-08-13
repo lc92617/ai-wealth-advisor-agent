@@ -8,6 +8,7 @@ MCP 多层知识融合客户端
 配置来源：config.py 中的 ApiConfig（MCP_API_BASE / MCP_AUTH_TOKEN / AUTH_COOKIE）。
 """
 
+import json
 import logging
 from typing import Dict, List, Optional
 
@@ -57,7 +58,7 @@ class McpClient:
         self,
         flow_ids: Optional[Dict[str, str]] = None,
         keyword_map: Optional[Dict[str, List[str]]] = None,
-        timeout: int = 15,
+        timeout: int = 120,
         result_max_len: int = 2000,
     ):
         """
@@ -222,7 +223,7 @@ class McpClient:
 
     def _call_api(self, flow_id: str, query: str) -> Optional[str]:
         """
-        底层 HTTP 调用 + 返回解析
+        底层 HTTP 调用 + 返回解析（与 api.py call_mcp_api + format_mcp_result 保持一致）
         :param flow_id: MCP 工作流 ID
         :param query: 用户查询
         :return: MCP 返回的文本结果，失败时返回 None
@@ -230,38 +231,55 @@ class McpClient:
         if not self._available or not self._config or not self._requests:
             return None
         try:
-            url = f"{self._config.api.mcp_api_base}/api/flow/{flow_id}/execute"
+            url = self._config.api.mcp_api_base
+            params = {
+                "mode": "WORK_FLOW",
+                "releaseState": "1",
+                "debugStream": "false",
+                "sessionId": "1",
+                "flowId": flow_id,
+                "inputVariableValue": json.dumps(
+                    {"query": query}, ensure_ascii=False
+                ),
+            }
             headers = {
                 "Authorization": f"Bearer {self._config.api.mcp_auth_token}",
                 "Cookie": self._config.api.mcp_cookie,
                 "Content-Type": "application/json",
             }
-            payload = {"input": query}
             logger.debug(
-                "[MCP] HTTP 请求 | url=%s | flow_id=%s | payload=%s",
-                url, flow_id, payload,
+                "[MCP] HTTP 请求 | url=%s | flow_id=%s | params=%s",
+                url, flow_id, params,
             )
-            resp = self._requests.post(
-                url, json=payload, headers=headers, timeout=self._timeout
+            resp = self._requests.get(
+                url, params=params, headers=headers,
+                timeout=self._timeout, allow_redirects=True,
             )
             resp.raise_for_status()
             result = resp.json()
             logger.debug(
                 "[MCP] HTTP 响应 | flow_id=%s | status=%d | resp_keys=%s",
-                flow_id, resp.status_code, list(result.keys()) if isinstance(result, dict) else "N/A",
+                flow_id, resp.status_code,
+                list(result.keys()) if isinstance(result, dict) else "N/A",
             )
-            # 解析 MCP 返回结构：data.outputs.output_0
-            output = (
-                result.get("data", {})
-                .get("outputs", {})
-                .get("output_0", "")
-            )
-            if output and isinstance(output, str):
-                return output.strip()
+            # 解析 MCP 返回结构（与 api.py format_mcp_result 一致）
+            if not isinstance(result, dict):
+                logger.warning(
+                    "[MCP] 返回非字典 | flow_id=%s | result_type=%s",
+                    flow_id, type(result).__name__,
+                )
+                return None
+            if result.get("code") == 0 and "data" in result:
+                data = result["data"]
+                if isinstance(data, dict):
+                    if "text" in data:
+                        text = data["text"]
+                        return text.strip() if isinstance(text, str) else str(text)
+                    return json.dumps(data, ensure_ascii=False, indent=2)
+                return str(data)
             logger.warning(
-                "[MCP] 返回结构无 output_0 | flow_id=%s | data_keys=%s",
-                flow_id,
-                list(result.get("data", {}).keys()) if isinstance(result.get("data"), dict) else "N/A",
+                "[MCP] 返回结构异常 | flow_id=%s | code=%s | result=%s",
+                flow_id, result.get("code"), str(result)[:200],
             )
             return None
         except self._requests.exceptions.Timeout:

@@ -33,6 +33,14 @@ from llm_factory import get_llm, is_llm_available
 # MCP 工具集成（可选，缺失时自动降级）
 from mcp_client import McpClient
 
+# 东方财富妙想 MCP 客户端（独立模块，EM_API_KEY 缺失时静默降级）
+try:
+    from eastmoney_mcp import EastMoneyMcpClient
+    EASTMONEY_MCP_AVAILABLE = True
+except ImportError:
+    EastMoneyMcpClient = None  # type: ignore
+    EASTMONEY_MCP_AVAILABLE = False
+
 # 配置日志
 logger = logging.getLogger(__name__)
 
@@ -54,6 +62,20 @@ class FundQAAssistant:
 
         # MCP 集成客户端（关键词路由 + 多工具聚合 + 异常降级）
         self.mcp = McpClient()
+
+        # 东方财富妙想 MCP 客户端（实时金融数据，EM_API_KEY 缺失时静默降级）
+        self.em_mcp: Optional[EastMoneyMcpClient] = None
+        if EASTMONEY_MCP_AVAILABLE:
+            try:
+                self.em_mcp = EastMoneyMcpClient()
+                self.em_mcp.initialize()  # 内部已处理 API KEY 缺失
+                if self.em_mcp.available:
+                    logger.info("[EM-MCP] 已启用 | 工具数=%d", len(self.em_mcp.list_tools()))
+                else:
+                    logger.info("[EM-MCP] 未启用（EM_API_KEY 未配置或握手失败）")
+            except Exception as e:
+                logger.debug("[EM-MCP] 初始化失败，不影响主流程: %s", e)
+                self.em_mcp = None
 
     def _initialize_rules_db(self) -> List[Dict[str, Any]]:
         """初始化22条私募基金规则数据库"""
@@ -418,6 +440,22 @@ class FundQAAssistant:
             except Exception as e:
                 logger.debug("MCP增强检索跳过（降级到LLM兜底）: %s", str(e))
 
+        # 步骤6.6: 东方财富 MCP 增强检索（实时金融数据，10jqka MCP 之后作为补充）
+        if self.em_mcp and self.em_mcp.available and self._is_realtime_query(query):
+            try:
+                em_context = self._try_em_mcp_search(query)
+                logger.debug("[流程] EM-MCP 检索: %s", "有数据" if em_context else "无数据")
+                if em_context:
+                    rule = self._get_rule_by_id(best_rule_id) if best_rule_id else None
+                    category = rule['category'] if rule and 'category' in rule else '实时数据'
+                    result = self._generate_mcp_enhanced_response(query, em_context, rule)
+                    if f"【{category}】" not in result:
+                        result = f"【{category}】{result}"
+                    self._save_to_cache(query, result)
+                    return result
+            except Exception as e:
+                logger.debug("东方财富MCP检索跳过: %s", str(e))
+
         # 步骤7: LLM增强回答（当匹配度不高时）
         rule = self._get_rule_by_id(best_rule_id) if best_rule_id else None
         category = rule['category'] if rule and 'category' in rule else '其他'
@@ -440,6 +478,71 @@ class FundQAAssistant:
             oldest_key = next(iter(self._query_cache))
             del self._query_cache[oldest_key]
         self._query_cache[query] = result
+
+    # ========== 东方财富 MCP 实时数据检索 ==========
+
+    def _is_realtime_query(self, query: str) -> bool:
+        """检测是否倾向于实时数据查询（启发式）
+
+        私募基金问答助手主要回答法规问题，但用户偶尔会问实时行情/净值。
+        通过关键词粗筛，避免对纯法规问题做无意义的 MCP 调用。
+        """
+        realtime_keywords = [
+            "今天", "今日", "最新", "现在", "实时", "行情", "股价", "收盘", "开盘",
+            "净值", "最新价", "市盈率", "涨跌", "今日价", "目前", "趋势",
+            "上证", "深证", "创业板", "科创板", "指数", "板块", "基金净值",
+        ]
+        # 6 位数字开头：可能是股票/基金代码
+        import re
+        if re.match(r'^\d{6}', query.strip()):
+            return True
+        return any(kw in query for kw in realtime_keywords)
+
+    def _try_em_mcp_search(self, query: str) -> Optional[str]:
+        """调用东方财富 MCP 检索实时数据
+
+        启发式选择工具：
+        1. 优先匹配 name/description 包含 search/通用/搜索 的工具
+        2. 退而求其次使用工具列表中的第一个
+        根据 inputSchema 自动构造参数（query / keyword / 第一个属性）。
+        """
+        if not self.em_mcp or not self.em_mcp.available:
+            return None
+        try:
+            tools = self.em_mcp.list_tools()
+            if not tools:
+                return None
+
+            # 启发式选择工具
+            target = None
+            for t in tools:
+                combined = (t.get("name", "") + " " + t.get("description", "")).lower()
+                if any(kw in combined for kw in ["search", "通用", "搜索", "general"]):
+                    target = t
+                    break
+            if not target:
+                target = tools[0]
+
+            # 根据 inputSchema 构造参数
+            schema = target.get("inputSchema", {}) or {}
+            properties = schema.get("properties", {}) or {}
+            args: Dict[str, Any] = {}
+            if "query" in properties:
+                args["query"] = query
+            elif "keyword" in properties:
+                args["keyword"] = query
+            elif properties:
+                first_key = next(iter(properties))
+                args[first_key] = query
+
+            result = self.em_mcp.call_tool(target["name"], args)
+            # call_tool 在错误时返回 "[EM-MCP 错误]..." 或 "[EM-MCP 调用失败]..."
+            if not result or result.startswith("[EM-MCP"):
+                return None
+            return result
+        except Exception as e:
+            logger.debug("[EM-MCP] 调用异常: %s", e)
+            return None
 
     def _calculate_keyword_scores(self, query: str) -> Dict[str, float]:
         """

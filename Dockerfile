@@ -23,6 +23,9 @@ RUN pip install --no-cache-dir -i https://pypi.tuna.tsinghua.edu.cn/simple \
 
 # 复制后端代码
 COPY web_api.py .
+COPY api.py .
+COPY config.py .
+COPY mcp_client.py .
 COPY main.py .
 COPY db.py .
 COPY auth.py .
