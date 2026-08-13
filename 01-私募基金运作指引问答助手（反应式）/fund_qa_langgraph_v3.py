@@ -25,7 +25,7 @@ import logging
 import os
 import sys
 from pathlib import Path
-from typing import List
+from typing import Dict, List, Optional
 
 # 把项目根目录加入 path，便于 import llm_factory / mcp_client / eastmoney_mcp
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -34,7 +34,7 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from langchain.agents import create_agent
 from langchain.tools import tool
-from langchain_core.messages import AIMessage, HumanMessage
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.errors import GraphRecursionError
 
@@ -57,28 +57,13 @@ logging.basicConfig(
 # ---------------------------------------------------------------------------
 SYSTEM_PROMPT = """你是"私募基金运作指引问答助手"，专注于私募基金法规、运作流程、合规要求的权威解答。
 
-## 你可使用的工具（按需自主调用，不需要就跳过）
+## 可用工具
 
-1. search_knowledge_base(query, top_k=3)
-   - 用途：在内置法规知识库中检索最相关的条文（22条规则，覆盖募集/监管/信披/投资范围/费用/退出/风控）。
-   - 何时用：用户问题涉及私募法规条款、合规要求、运作流程时**优先调用**。
+你拥有以下工具，**每个工具的 description 已写明用途、适用场景和参数，请直接根据 description 自主决定何时调用**，不要凭工具名猜测：
 
-2. search_finance_info(query)
-   - 用途：通过 MCP 金融数据通道查询行情/估值/财报等真实市场数据。
-   - 何时用：用户问到具体股票/基金/指数/行情/财务数据时。
-
-3. search_brokerage_business(query)
-   - 用途：查询券商业务规则（开户/权限/办理流程）。
-   - 何时用：用户问到开户、销户、业务办理等流程问题。
-
-4. search_market_news(query)
-   - 用途：拉取最新市场资讯/公告/研报。
-   - 何时用：用户提到"最新"、"新闻"、"公告"、"动态"等。
-
-5. search_general(query)
-   - 用途：通用搜索兜底，当上述专用通道没有命中时使用。
-
-{em_tools_hint}
+- search_knowledge_base：本地法规 RAG（私募基金运作指引相关条文检索）
+- 多个 MCP 聚合通道：连接外部数据源（行情/资讯/券商业务/通用搜索）
+- 东方财富 MCP 工具（如已挂载）：实时行情、个股资讯、财务数据
 
 ## 工作原则
 
@@ -99,26 +84,43 @@ SYSTEM_PROMPT = """你是"私募基金运作指引问答助手"，专注于私�
 
 
 # ---------------------------------------------------------------------------
+# 2. 工具来源标签：用于日志分类的"MCP 来源"标识
+# ---------------------------------------------------------------------------
+SOURCE_KNOWLEDGE_BASE = "知识库"   # 本地 RAG 检索
+SOURCE_TONGHUASHUN    = "同花顺"   # 内置 MCP 聚合通道（4 个）
+SOURCE_EASTMONEY      = "东方财富" # 东方财富 MCP（动态工具，按需挂载）
+
+# 工具名 -> 来源的映射。
+#   - 法规知识库与 4 个同花顺 MCP 通道为静态映射，构造时一次性写入；
+#   - 东方财富 MCP 的工具名是动态的（来自 MCP 服务握手），挂载时按需扩展。
+TOOL_SOURCE_MAP: Dict[str, str] = {}
+
+
+# ---------------------------------------------------------------------------
 # 3. Tool 适配层：把现有能力封装成 LangChain Tool
 # ---------------------------------------------------------------------------
-def _build_tools(em_enabled: bool) -> tuple[List, str]:
+def _build_tools(em_enabled: bool) -> List:
     """
-    构造所有 LangChain Tool 列表，并返回带东方财富工具提示的 system prompt 片段。
+    构造所有 LangChain Tool 列表。
 
-    Returns:
-        (tools, em_tools_hint)
+    工具描述统一放在 @tool 装饰器中，
+    由 LangChain 的 bind_tools 自动传给 LLM，无需在 system prompt 里再列举。
     """
     # ---- 3.1 法规知识库（RAG）----
     kb = get_knowledge_base()
 
-    @tool
+    @tool(
+        description=(
+            "在私募基金法规知识库中检索最相关的条文。"
+            "适用于：私募法规条款、合格投资者、管理人资质、信息披露、费用结构、清算流程等。"
+        )
+    )
     def search_knowledge_base(query: str, top_k: int = 3) -> str:
         """在私募基金法规知识库中检索最相关的条文。
-        适用于：私募法规条款、合格投资者、管理人资质、信息披露、费用结构、清算流程等。
 
         Args:
             query: 用户问题的核心关键词，不要包含寒暄。
-            top_k: 返回的最相关文档数，默认3。
+            top_k: 返回的最相关文档数，默认 3。
         """
         results = kb.search(query, top_k=max(1, min(int(top_k), 5)))
         if not results:
@@ -142,31 +144,59 @@ def _build_tools(em_enabled: bool) -> tuple[List, str]:
         result = mcp.search(query, tool_type)
         return result or f"[MCP-{tool_type}] 未返回有效内容。"
 
-    @tool
+    @tool(
+        description=(
+            "通过 MCP 金融数据通道查询股票/基金/指数/估值/财报等市场数据。"
+            "适用于：行情、涨跌、净值、市盈率、市净率、K线、宏观数据、财务指标等。"
+        )
+    )
     def search_finance_info(query: str) -> str:
-        """通过 MCP 金融数据通道查询股票/基金/指数/估值/财报等市场数据。
-        适用于：行情、涨跌、净值、市盈率、市净率、K线、宏观数据、财务指标等。
+        """通过 MCP 金融数据通道查询市场数据。
+
+        Args:
+            query: 用户问题的关键词，例如「贵州茅台 最新行情」。
         """
         return _safe_mcp_search("finance", query)
 
-    @tool
+    @tool(
+        description=(
+            "查询券商业务规则与办理流程。"
+            "适用于：开户、销户、权限开通、业务办理、流程手续等。"
+        )
+    )
     def search_brokerage_business(query: str) -> str:
         """查询券商业务规则与办理流程。
-        适用于：开户、销户、权限开通、业务办理、流程手续等。
+
+        Args:
+            query: 用户问题的关键词，例如「创业板权限开通」。
         """
         return _safe_mcp_search("static", query)
 
-    @tool
+    @tool(
+        description=(
+            "拉取最新市场资讯、公告、研报、新闻动态。"
+            "适用于：用户提到「最新」「新闻」「公告」「动态」「快讯」等。"
+        )
+    )
     def search_market_news(query: str) -> str:
         """拉取最新市场资讯、公告、研报、新闻动态。
-        适用于：用户提到"最新"、"新闻"、"公告"、"动态"、"快讯"等。
+
+        Args:
+            query: 用户问题的关键词，例如「今日 A 股 重要公告」。
         """
         return _safe_mcp_search("information", query)
 
-    @tool
+    @tool(
+        description=(
+            "通用搜索兜底通道，当专用工具未命中时使用。"
+            "适用于：上述三类专用工具无相关结果或问题覆盖面较广时。"
+        )
+    )
     def search_general(query: str) -> str:
-        """通用搜索兜底通道，当专用工具未命中时使用。
-        适用于：上述三类专用工具无相关结果或问题覆盖面较广时。
+        """通用搜索兜底通道。
+
+        Args:
+            query: 用户问题的关键词。
         """
         return _safe_mcp_search("search", query)
 
@@ -178,30 +208,33 @@ def _build_tools(em_enabled: bool) -> tuple[List, str]:
         search_general,
     ]
 
+    # ---- 来源映射集中注册（一次性写入，后续 Agent 运行期只读）----
+    # 知识库（本地 RAG）
+    TOOL_SOURCE_MAP[search_knowledge_base.name] = SOURCE_KNOWLEDGE_BASE
+    # 同花顺内置 MCP 聚合通道（4 个）
+    for _t in (
+        search_finance_info,
+        search_brokerage_business,
+        search_market_news,
+        search_general,
+    ):
+        TOOL_SOURCE_MAP[_t.name] = SOURCE_TONGHUASHUN
+
     # ---- 3.3 东方财富 MCP 工具（动态）----
-    em_tools_hint = ""
     if em_enabled:
         try:
             from eastmoney_mcp.langchain_tools import get_langchain_tools
             em_tools = get_langchain_tools()
             if em_tools:
+                # 动态工具名需逐个登记来源
+                for _t in em_tools:
+                    TOOL_SOURCE_MAP[_t.name] = SOURCE_EASTMONEY
                 tools.extend(em_tools)
-                em_tools_hint = (
-                    f"\n6. 东方财富 MCP 工具（共 {len(em_tools)} 个）："
-                    f"{', '.join(t.name for t in em_tools)}\n"
-                    "   - 用途：实时行情、个股资讯、财务数据等。\n"
-                    "   - 何时用：用户问「贵州茅台行情」、「某只股票财务数据」等。\n"
-                )
                 logger.info("[v3] 已挂载 %d 个东方财富 MCP 工具", len(em_tools))
         except Exception as e:
             logger.warning("[v3] 东方财富 MCP 工具加载失败: %s", e)
 
-    if not em_enabled:
-        em_tools_hint = (
-            "\n6. 东方财富 MCP 工具：当前未启用（EM_API_KEY 未配置）。\n"
-        )
-
-    return tools, em_tools_hint
+    return tools
 
 
 # ---------------------------------------------------------------------------
@@ -252,20 +285,20 @@ def _get_agent():
         )
 
     em_enabled = bool(os.getenv("EM_API_KEY", "").strip())
-    tools, em_hint = _build_tools(em_enabled=em_enabled)
+    tools = _build_tools(em_enabled=em_enabled)
     _cached_tools = tools
 
-    system_text = SYSTEM_PROMPT.format(em_tools_hint=em_hint)
-    _cached_system_text = system_text
+    _cached_system_text = SYSTEM_PROMPT
     logger.info(
         "[v3] Agent 初始化完成 | 工具数=%d | 东方财富工具=%s",
-        len(tools), "已挂载" if em_enabled and any(t.name not in {
+        len(tools),
+        "已挂载" if em_enabled and any(t.name not in {
             "search_knowledge_base", "search_finance_info",
             "search_brokerage_business", "search_market_news", "search_general"
         } for t in tools) else "未启用",
     )
 
-    _cached_agent = _build_agent(tools, system_text)
+    _cached_agent = _build_agent(tools, SYSTEM_PROMPT)
     return _cached_agent
 
 
@@ -314,20 +347,98 @@ def run_agent(query: str, thread_id: str = "default", verbose: bool = False) -> 
     final_msg = state["messages"][-1]
     answer = final_msg.content if isinstance(final_msg.content, str) else str(final_msg.content)
 
-    # 提取本轮 tool_calls 记录
+    # 提取本轮 tool_calls 记录（同时打来源标签 + 关联返回结果）
     tool_calls = []
+    source_counter: Dict[str, int] = {}
+
+    # 1) 先扫描所有 ToolMessage，建立 tool_call_id -> 返回内容 的映射
+    tool_results: Dict[str, str] = {}
+    for msg in state["messages"]:
+        if isinstance(msg, ToolMessage) and msg.tool_call_id:
+            content = msg.content if isinstance(msg.content, str) else str(msg.content)
+            tool_results[msg.tool_call_id] = content
+
+    # 2) 再扫描 AIMessage.tool_calls，关联来源 + 结果
     for msg in state["messages"]:
         if isinstance(msg, AIMessage) and msg.tool_calls:
             for tc in msg.tool_calls:
+                tc_id = tc.get("id") or ""
+                tc_name = tc.get("name") or ""
+                tc_args = tc.get("args")
+                # 按工具名查来源；未登记的标为"未知来源"
+                source = TOOL_SOURCE_MAP.get(tc_name, "未知来源")
+                # 关联返回结果（可能找不到，例如工具异常未生成 ToolMessage）
+                tc_result = tool_results.get(tc_id)
                 tool_calls.append({
-                    "name": tc.get("name"),
-                    "args": tc.get("args"),
+                    "name": tc_name,
+                    "args": tc_args,
+                    "source": source,
+                    "result": tc_result,
                 })
+                source_counter[source] = source_counter.get(source, 0) + 1
+
+    # ============ 工具调用日志（始终打印，不依赖 verbose）============
+    # 结果按来源分级截断（可通过环境变量 LOG_RESULT_MAX_LEN 覆盖）
+    _default_max_len = int(os.getenv("LOG_RESULT_MAX_LEN", "0") or 0)
+    RESULT_MAX_LEN: Dict[str, int] = {
+        SOURCE_KNOWLEDGE_BASE: _default_max_len or 300,  # 知识库条文通常较长
+        SOURCE_TONGHUASHUN:    _default_max_len or 500,  # 同花顺数据
+        SOURCE_EASTMONEY:      _default_max_len or 500,  # 东方财富行情
+    }
+
+    def _format_result(result: str, source: str) -> str:
+        """把工具返回的多行字符串折叠为单行，再按来源截断。"""
+        if not result:
+            return "(空)"
+        # 多行折叠：去掉首尾空白后用 " | " 拼接非空行
+        flat = " | ".join(
+            line.strip() for line in result.splitlines() if line.strip()
+        )
+        max_len = RESULT_MAX_LEN.get(source, 400)
+        if len(flat) <= max_len:
+            return flat
+        return f"{flat[:max_len]}... (截断, 原长度={len(flat)}字符)"
+
+    if tool_calls:
+        # 来源分布：固定展示三类已知来源（缺则为 0），便于一眼扫读
+        distribution = (
+            f"{SOURCE_KNOWLEDGE_BASE}={source_counter.get(SOURCE_KNOWLEDGE_BASE, 0)} | "
+            f"{SOURCE_TONGHUASHUN}={source_counter.get(SOURCE_TONGHUASHUN, 0)} | "
+            f"{SOURCE_EASTMONEY}={source_counter.get(SOURCE_EASTMONEY, 0)}"
+        )
+        # 若出现"未知来源"，追加到末尾
+        unknown_cnt = source_counter.get("未知来源", 0)
+        if unknown_cnt:
+            distribution += f" | 未知来源={unknown_cnt}"
+
+        logger.info(
+            "[v3] thread=%s | 共 %d 个工具调用 | 来源分布: %s",
+            thread_id, len(tool_calls), distribution,
+        )
+        for i, tc in enumerate(tool_calls, 1):
+            logger.info(
+                "  └─ [%-5s] 工具%d: %s  args=%s",
+                tc["source"], i, tc["name"], tc["args"],
+            )
+            # 打印返回结果（折叠 + 按来源截断）
+            if tc["result"] is not None:
+                logger.info(
+                    "       ↳ 结果: %s",
+                    _format_result(tc["result"], tc["source"]),
+                )
+            else:
+                logger.info("       ↳ 结果: (未取到 ToolMessage)")
+    else:
+        logger.info(
+            "[v3] thread=%s | 本次未调用任何工具（LLM 直接回答）",
+            thread_id,
+        )
+    # ==============================================================
 
     if verbose:
         print(f"\n[v3] thread={thread_id} | 共执行 {len(state['messages'])} 条消息，本轮调用工具 {len(tool_calls)} 次")
         for i, tc in enumerate(tool_calls, 1):
-            print(f"  - 工具{i}: {tc['name']}({tc['args']})")
+            print(f"  - 工具{i} [{tc['source']}]: {tc['name']}({tc['args']})")
 
     return {
         "answer": answer,
@@ -381,7 +492,7 @@ class FundQAAssistant:
             result = run_agent(
                 query,
                 thread_id=self.thread_id,
-                verbose=False,
+                verbose=True,
             )
         except Exception as e:
             logger.exception("[v3 FundQAAssistant] 处理失败: %s", e)
