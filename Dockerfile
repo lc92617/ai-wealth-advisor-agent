@@ -30,12 +30,16 @@ COPY main.py .
 COPY db.py .
 COPY auth.py .
 COPY llm_factory.py .
-COPY .env.example .env
+#COPY .env.example .env
+# 复制东方财富MCP
+COPY eastmoney_mcp "./eastmoney_mcp"
 
 # 复制三个子系统
 COPY "01-私募基金运作指引问答助手（反应式）" "./01-私募基金运作指引问答助手（反应式）"
 COPY "02-智能投研助手（深思熟虑）" "./02-智能投研助手（深思熟虑）"
 COPY "03-投顾AI助手（混合式）" "./03-投顾AI助手（混合式）"
+
+
 
 # 创建日志目录
 RUN mkdir -p logs
