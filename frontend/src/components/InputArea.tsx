@@ -128,14 +128,7 @@ export default function InputArea({ onSend, onStop, researchIndustry, researchHo
             </button>
           )}
         </div>
-        <p className="mt-2 text-center text-[10px] text-text-muted">
-          基于 LangChain + LangGraph + Qwen-Turbo 构建 · AI生成内容仅供参考，不构成投资建议
-          <br />
-          <span className="text-red-400/60">
-            本系统不具备金融牌照资质，所有分析结果需经专业持牌机构复核确认后方可作为决策依据
-          </span>
-        </p>
-      </div>
+        </div>
     </div>
   )
 }
