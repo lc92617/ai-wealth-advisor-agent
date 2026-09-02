@@ -61,15 +61,22 @@ SYSTEM_PROMPT = """你是"私募基金运作指引问答助手"，专注于私�
 
 你拥有以下工具，**每个工具的 description 已写明用途、适用场景和参数，请直接根据 description 自主决定何时调用**，不要凭工具名猜测：
 
-- search_knowledge_base：本地法规 RAG（私募基金运作指引相关条文检索）
+- 智眸知识库工具（如已挂载）：远程知识库 RAG 问答、文件检索等（**任何问题都优先使用**）
+  - kb_search_file：在智眸知识库中按关键字搜索相关文件
+  - kb_chat：对智眸知识库进行 RAG 问答，获取基于知识库内容的回答
+- search_knowledge_base：本地法规 RAG（私募基金运作指引相关条文检索，作为智眸知识库的**兜底**）
 - 多个 MCP 聚合通道：连接外部数据源（行情/资讯/券商业务/通用搜索）
 - 东方财富 MCP 工具（如已挂载）：实时行情、个股资讯、财务数据
 
 ## 工作原则
 
-- **先检索再回答**：涉及法规条款时，先调用 search_knowledge_base，再用检索结果作答。
+- **智眸知识库优先（最高优先级）**：**任何问题**（包括法规条款、知识问答、概念解释等）都**必须先使用智眸知识库工具**回答。具体流程：
+  1. **同时调用** `kb_search_file` 和 `kb_chat` 两个工具（`kb_search_file` 用于搜索相关文件，`kb_chat` 用于获取 RAG 问答结果），两者**都要调用**，不要只调一个。
+  2. 根据 `kb_search_file` 返回的文件列表和 `kb_chat` 返回的问答结果，综合组织回答。
+  3. 如果 `kb_chat` 返回"[KB 问答失败]"或空结果，且 `kb_search_file` 也未搜到相关文件，说明智眸知识库未检索到内容，**再调用 `search_knowledge_base`（本地知识库）** 作为兜底。
+- **本地知识库仅作兜底**：只有当智眸知识库（kb_search_file + kb_chat）均未返回有效结果时，才使用 `search_knowledge_base`。
 - **真实数据优先**：用户问实时行情/新闻时，调用对应 MCP 工具，不要凭记忆编造数据。
-- **无需工具就别调**：寒暄、问候、纯概念解释等问题，可直接回答，不浪费工具调用。
+- **无需工具就别调**：寒暄、问候等问题，可直接回答，不浪费工具调用。
 - **可多次调用**：必要时连续调用多个工具，例如先查知识库再查行情。
 - **不要重复调用**：同一个工具同一参数只调一次；前一次调用已拿到结果就不要再调。
 - **遇到死循环或查不到**：明确告诉用户"未能查到"，不要再换工具继续试。
@@ -86,9 +93,10 @@ SYSTEM_PROMPT = """你是"私募基金运作指引问答助手"，专注于私�
 # ---------------------------------------------------------------------------
 # 2. 工具来源标签：用于日志分类的"MCP 来源"标识
 # ---------------------------------------------------------------------------
-SOURCE_KNOWLEDGE_BASE = "知识库"   # 本地 RAG 检索
+SOURCE_KNOWLEDGE_BASE = "本地知识库"   # 本地 RAG 检索
 SOURCE_TONGHUASHUN    = "同花顺"   # 内置 MCP 聚合通道（4 个）
 SOURCE_EASTMONEY      = "东方财富" # 东方财富 MCP（动态工具，按需挂载）
+SOURCE_KB_CLIENT      = "智眸知识库" # 智眸知识库客户端（远程 RAG 问答/检索）
 
 # 工具名 -> 来源的映射。
 #   - 法规知识库与 4 个同花顺 MCP 通道为静态映射，构造时一次性写入；
@@ -219,6 +227,24 @@ def _build_tools(em_enabled: bool) -> List:
         search_general,
     ):
         TOOL_SOURCE_MAP[_t.name] = SOURCE_TONGHUASHUN
+
+    # ---- 3.2b 智眸知识库客户端（远程 RAG 问答 / 检索）----
+    try:
+        from knowledge_base_client import get_langchain_tools as get_kb_client_tools
+        _KB_RETRIEVAL_TOOL_NAMES = {"kb_chat", "kb_search_file"}
+        kb_client_tools = [
+            t for t in get_kb_client_tools()
+            if t.name in _KB_RETRIEVAL_TOOL_NAMES
+        ]
+        if kb_client_tools:
+            for _t in kb_client_tools:
+                TOOL_SOURCE_MAP[_t.name] = SOURCE_KB_CLIENT
+            tools.extend(kb_client_tools)
+            logger.info("[v3] 已挂载 %d 个智眸知识库检索工具: %s",
+                        len(kb_client_tools),
+                        [t.name for t in kb_client_tools])
+    except Exception as e:
+        logger.warning("[v3] 智眸知识库工具加载失败: %s", e)
 
     # ---- 3.3 东方财富 MCP 工具（动态）----
     if em_enabled:
@@ -384,6 +410,7 @@ def run_agent(query: str, thread_id: str = "default", verbose: bool = False) -> 
         SOURCE_KNOWLEDGE_BASE: _default_max_len or 300,  # 知识库条文通常较长
         SOURCE_TONGHUASHUN:    _default_max_len or 500,  # 同花顺数据
         SOURCE_EASTMONEY:      _default_max_len or 500,  # 东方财富行情
+        SOURCE_KB_CLIENT:      _default_max_len or 500,  # 知识库 API 返回
     }
 
     def _format_result(result: str, source: str) -> str:
@@ -404,7 +431,8 @@ def run_agent(query: str, thread_id: str = "default", verbose: bool = False) -> 
         distribution = (
             f"{SOURCE_KNOWLEDGE_BASE}={source_counter.get(SOURCE_KNOWLEDGE_BASE, 0)} | "
             f"{SOURCE_TONGHUASHUN}={source_counter.get(SOURCE_TONGHUASHUN, 0)} | "
-            f"{SOURCE_EASTMONEY}={source_counter.get(SOURCE_EASTMONEY, 0)}"
+            f"{SOURCE_EASTMONEY}={source_counter.get(SOURCE_EASTMONEY, 0)} | "
+            f"{SOURCE_KB_CLIENT}={source_counter.get(SOURCE_KB_CLIENT, 0)}"
         )
         # 若出现"未知来源"，追加到末尾
         unknown_cnt = source_counter.get("未知来源", 0)

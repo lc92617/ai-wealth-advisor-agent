@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import logging
 import sys
 
@@ -28,7 +29,7 @@ def main() -> int:
     parser.add_argument(
         "--kb-id",
         type=int,
-        default=None,
+        default=37,
         help="校验目标知识库 ID（可选，调 /v1/kb/info 验证）",
     )
     parser.add_argument(
@@ -38,7 +39,7 @@ def main() -> int:
     )
     parser.add_argument(
         "--question",
-        default="你好，请做个自我介绍",
+        default="你好，请介绍下恒生投顾交易系统",
         help="验证流式问答时使用的问句",
     )
     parser.add_argument("-v", "--verbose", action="store_true", help="DEBUG 日志")
@@ -69,9 +70,10 @@ def main() -> int:
             logger.error("获取 token 失败: %s", e)
             return 1
         logger.info(
-            "token OK | expires_in=%ss | token_type=%s",
+            "token OK | expires_in=%ss | token_type=%s | access_token=%s",
             token.expires_in,
             token.token_type,
+            token.access_token,
         )
 
         # 2. 业务自检
@@ -83,12 +85,13 @@ def main() -> int:
                 logger.warning("kb_info 失败: %s", e)
 
         try:
-            page = client.kb_list(page=0, size=10)
+            page = client.kb_list(page=1, size=10)
             logger.info(
-                "kb_list OK | total=%s, current_page=%s, returned=%d",
+                "kb_list OK | total=%s, current_page=%s, returned=%d, ki_list=%s",
                 page.total,
                 page.currentPage,
                 len(page.items()),
+                page.items()
             )
         except KnowledgeBaseError as e:
             logger.warning("kb_list 失败: %s", e)
@@ -97,12 +100,7 @@ def main() -> int:
         if not args.skip_chat:
             logger.info("流式问答自检（请确保目标知识库 ID 在白名单内）...")
             try:
-                page = client.kb_list(page=0, size=1)
-                kbs = page.items()
-                if not kbs or not kbs[0].id:
-                    logger.warning("未找到可用的 kb_id，跳过流式问答自检")
-                    return 0
-                kb_id = int(kbs[0].id)
+                kb_id = int(args.kb_id)
                 events = list(client.chat_create_parsed(
                     kb_ids=[kb_id],
                     messages=[{"role": "user", "content": args.question}],
@@ -110,8 +108,13 @@ def main() -> int:
                 if not events:
                     logger.warning("流式问答未返回任何事件")
                     return 0
-                answer = "".join(e.content or "" for e in events)
-                logger.info("流式问答 OK | 事件=%d | 答案片段=%s", len(events), answer[:80])
+                answer = "".join(
+                    base64.b64decode(e.data).decode("utf-8")
+                    if isinstance(e.data, str) and e.data
+                    else (e.content or "")
+                    for e in events
+                )
+                logger.info("流式问答 OK | 事件=%d | 答案片段=%s | events=%s", len(events), answer[:80], events)
             except KnowledgeBaseError as e:
                 logger.error("流式问答失败: %s", e)
                 return 1

@@ -2,7 +2,7 @@
 
 从环境变量加载。"""
 import os
-from typing import Optional
+from typing import List, Optional
 from pydantic import BaseModel, Field
 
 
@@ -20,6 +20,10 @@ class KnowledgeBaseConfig(BaseModel):
         description="终端用户名，作为 X-User-Name 头部",
     )
     timeout: int = Field(default=60, description="单次请求超时秒数")
+    kb_ids: List[int] = Field(
+        default_factory=list,
+        description="默认知识库 ID 列表（逗号分隔，从 KB_IDS 环境变量加载）",
+    )
     enabled: bool = Field(
         default=False,
         description="模块开关；凭据缺失时自动置 False",
@@ -34,6 +38,18 @@ def load_kb_config() -> KnowledgeBaseConfig:
     user_name = os.getenv("KB_USER_NAME", "default_user").strip() or "default_user"
     timeout = int(os.getenv("KB_TIMEOUT", "60"))
 
+    # 解析 KB_IDS，逗号分隔的整数列表
+    raw_kb_ids = os.getenv("KB_IDS", "").strip()
+    kb_ids: List[int] = []
+    if raw_kb_ids:
+        for part in raw_kb_ids.split(","):
+            part = part.strip()
+            if part:
+                try:
+                    kb_ids.append(int(part))
+                except ValueError:
+                    pass
+
     enabled = bool(base_url and client_id and client_secret)
     return KnowledgeBaseConfig(
         base_url=base_url,
@@ -41,5 +57,6 @@ def load_kb_config() -> KnowledgeBaseConfig:
         client_secret=client_secret,
         user_name=user_name,
         timeout=timeout,
+        kb_ids=kb_ids,
         enabled=enabled,
     )

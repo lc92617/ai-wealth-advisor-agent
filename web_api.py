@@ -24,7 +24,6 @@ from fastapi import FastAPI, HTTPException, Request, Security, Depends
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import APIKeyHeader
 from pydantic import BaseModel, Field
-from pydantic_settings import BaseSettings
 from logging.handlers import RotatingFileHandler
 
 # 将项目根目录和各子目录添加到模块搜索路径
@@ -37,53 +36,9 @@ sys.path.insert(0, os.path.join(BASE_DIR, "03-投顾AI助手（混合式）"))
 # 导入共享数据库模块（替换原有JSON DataStore）
 import db
 
-
 # ========== 统一配置管理 ==========
-
-class Settings(BaseSettings):
-    """
-    应用配置（支持环境变量和.env文件）
-    """
-    # 服务配置
-    app_host: str = "0.0.0.0"
-    app_port: int = 8002
-    app_name: str = "智能投顾AI助手系统"
-    app_version: str = "1.0.0"
-    debug: bool = False
-
-    # API认证（逗号分隔的合法API Key列表，为空则不启用认证）
-    api_keys: str = ""
-    api_key_name: str = "X-API-Key"
-
-    # CORS配置（逗号分隔的允许域名列表）
-    cors_origins: str = "http://localhost:5173,http://localhost:3000,http://127.0.0.1:5173,http://127.0.0.1:3000"
-
-    # 速率限制（每分钟最大请求数）
-    rate_limit_per_minute: int = 30
-
-    # 请求超时（秒）- 投研分析5阶段LLM调用需要较长时间
-    request_timeout: int = 600
-
-    # 日志配置
-    log_file: str = "logs/app.log"
-    log_max_bytes: int = 10 * 1024 * 1024  # 10MB
-    log_backup_count: int = 5
-
-    # LLM配置
-    dashscope_api_key: str = ""
-
-    # 私募基金问答助手版本：v2（反应式硬编码流程）/ v3（LangGraph ReAct 自主决策，默认）
-    # 可通过环境变量 FUND_QA_VERSION 覆盖，例如：FUND_QA_VERSION=v2 python web_api.py
-    fund_qa_version: str = "v3"
-
-    model_config = {
-        "env_file": ".env",
-        "env_file_encoding": "utf-8",
-        "extra": "ignore"
-    }
-
-
-settings = Settings()
+# Settings 类和 settings 单例从 settings.py 导入，与 main.py 共享同一套配置
+from settings import Settings, settings
 
 
 # ========== 数据存储（SQLite数据库，已替换原有JSON DataStore） ==========
@@ -545,7 +500,7 @@ async def health_check():
     """
     健康检查接口，返回服务状态和配置情况
     """
-    api_key = os.getenv('DASHSCOPE_API_KEY', '') or settings.dashscope_api_key
+    api_key = settings.llm_api_key or settings.dashscope_api_key
     valid_keys = _get_valid_api_keys()
     return HealthResponse(
         status="running",

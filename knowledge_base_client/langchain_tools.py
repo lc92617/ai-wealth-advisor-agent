@@ -18,6 +18,7 @@
 """
 from __future__ import annotations
 
+import base64
 import json
 import logging
 from typing import Any, Dict, List, Optional
@@ -35,7 +36,10 @@ logger = logging.getLogger(__name__)
 # ============================================================
 class KbChatArgs(BaseModel):
     question: str = Field(..., description="用户问题")
-    kb_ids: List[int] = Field(..., description="目标知识库 ID 列表（必填且在白名单内）")
+    kb_ids: Optional[List[int]] = Field(
+        default=None,
+        description="目标知识库 ID 列表（白名单内）；不传则使用 .env 中 KB_IDS 配置的默认知识库",
+    )
     chat_id: Optional[int] = Field(default=None, description="多轮会话 ID")
     history: Optional[List[Dict[str, Any]]] = Field(
         default=None,
@@ -112,7 +116,7 @@ def _kb_chat(
     client: KnowledgeBaseClient,
     *,
     question: str,
-    kb_ids: List[int],
+    kb_ids: Optional[List[int]],
     chat_id: Optional[int],
     history: Optional[List[Dict[str, Any]]],
     mode: Optional[str],
@@ -122,6 +126,12 @@ def _kb_chat(
     err = _guard(client)
     if err:
         return err
+
+    # kb_ids 未传时使用 .env 中 KB_IDS 配置的默认知识库
+    if not kb_ids:
+        kb_ids = client._config.kb_ids
+    if not kb_ids:
+        return "[KB 问答失败] 未指定知识库 ID，请在 .env 中配置 KB_IDS 或调用时传入 kb_ids"
 
     messages: List[Dict[str, Any]] = []
     for item in history or []:
@@ -148,11 +158,19 @@ def _kb_chat(
         ):
             if ev.kbSessionId and not kb_session_id:
                 kb_session_id = ev.kbSessionId
-            if ev.content:
-                pieces.append(ev.content)
+
+            # SSE data 字段为 base64 编码的纯文本，解码后累加
+            if isinstance(ev.data, str) and ev.data:
+                try:
+                    pieces.append(base64.b64decode(ev.data).decode("utf-8"))
+                except Exception:
+                    pieces.append(ev.data)
+
             if ev.reasoning and reason_included:
                 reasoning.append(ev.reasoning)
+
         answer = "".join(pieces)
+        logger.info("[KB chat] SSE 聚合完成, 文本长度=%d", len(answer))
         return _safe({
             "answer": answer,
             "reasoning": "".join(reasoning) if reason_included else None,
@@ -293,12 +311,13 @@ def get_langchain_tools(
             name="kb_chat",
             description=(
                 "对知识库进行 RAG 问答（SSE 流式，工具内部聚合返回完整答案）。"
-                "必填 kb_ids（白名单内）、question；可选 chat_id、history、mode、llm_version、reason_included。"
+                "必填 question；kb_ids 可不传（默认使用 .env 中 KB_IDS 配置的知识库）；"
+                "可选 chat_id、history、mode、llm_version、reason_included。"
             ),
             func=lambda **kw: _kb_chat(
                 client,
                 question=kw["question"],
-                kb_ids=kw["kb_ids"],
+                kb_ids=kw.get("kb_ids"),
                 chat_id=kw.get("chat_id"),
                 history=kw.get("history"),
                 mode=kw.get("mode"),

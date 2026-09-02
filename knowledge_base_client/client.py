@@ -65,9 +65,9 @@ from .models import (
 logger = logging.getLogger(__name__)
 
 
-# 网关中转入口
-COMMON_ENTRY = "/api/kb-api/kb_common_api"   # 用户态业务
-ADMIN_ENTRY = "/api/kb-api/kb_admin_api"     # 管理类业务
+# 网关中转入口（不含网关级前缀 /api，由 _url 自动拼接；/kb-api 是知识库命名空间）
+COMMON_ENTRY = "/kb-api/kb_common_api"   # 用户态业务
+ADMIN_ENTRY = "/kb-api/kb_admin_api"     # 管理类业务
 
 
 class KnowledgeBaseError(Exception):
@@ -238,7 +238,7 @@ class KnowledgeBaseClient:
         if refresh_token is not None:
             params.setdefault("refresh_token", refresh_token)
 
-        url = self._url("/api/kb-api/auth/token")
+        url = self._url("/kb-api/auth/token")
         try:
             resp = self._session.post(
                 url,
@@ -304,7 +304,7 @@ class KnowledgeBaseClient:
             raise KnowledgeBaseError("缺少 access_token")
         if not self.available:
             raise KnowledgeBaseError("知识库客户端未启用")
-        url = self._url("/api/kb-api/auth/token")
+        url = self._url("/kb-api/auth/token")
         try:
             resp = self._session.delete(
                 url,
@@ -852,7 +852,7 @@ class KnowledgeBaseClient:
         if save_chat_history is not None:
             body["saveChatHistory"] = save_chat_history
 
-        url = self._url("/api/kb-api/v1/chat/create")
+        url = self._url("/kb-api/v1/chat/create")
         headers = self._headers_with_token()
         headers["Content-Type"] = "application/json"
         headers["Accept"] = "text/event-stream"
@@ -907,7 +907,7 @@ class KnowledgeBaseClient:
 
         专用端点（不走 kb_common_api），响应为 ``CommonResult<Void>``。
         """
-        url = self._url("/api/kb-api/v1/chat/stop")
+        url = self._url("/kb-api/v1/chat/stop")
         headers = self._headers_with_token()
         headers["Content-Type"] = "application/json"
 
