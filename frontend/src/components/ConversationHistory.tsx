@@ -68,7 +68,7 @@ export default function ConversationHistory({ isOpen, onClose, onSelectThread }:
 
   const tabLabel = (type: string) => {
     switch (type) {
-      case 'fund-qa': return '基金问答'
+      case 'fund-qa': return '投顾助手'
       case 'research': return '投研分析'
       case 'wealth-advisor': return '财富顾问'
       default: return type
@@ -95,7 +95,7 @@ export default function ConversationHistory({ isOpen, onClose, onSelectThread }:
         ? thread.first_message.slice(0, 30) + '...'
         : thread.first_message
     }
-    if (thread.tab_type === 'fund-qa') return '私募基金法规问答'
+    if (thread.tab_type === 'fund-qa') return '投顾问答'
     if (thread.tab_type === 'research') return '投研分析报告'
     return '财富管理咨询'
   }

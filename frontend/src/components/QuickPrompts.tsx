@@ -2,10 +2,10 @@ import { useChatStore, type TabType } from '../store'
 
 const prompts: Record<TabType, string[]> = {
   'fund-qa': [
-    '合格投资者标准是什么？',
-    '私募基金有哪些费用？',
-    '风险等级如何划分？',
-    '禁止行为有哪些？',
+    '什么是投资者适当性管理？',
+    '如何进行资产配置？',
+    '理财产品有哪些风险等级？',
+    '什么是基金定投策略？',
   ],
   research: [
     '新能源汽车行业投资机会',

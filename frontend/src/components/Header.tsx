@@ -3,7 +3,7 @@ import { useChatStore, type TabType } from '../store'
 import { logout } from '../api'
 
 const tabs: { key: TabType; label: string; icon: string }[] = [
-  { key: 'fund-qa', label: '基金问答', icon: '📋' },
+  { key: 'fund-qa', label: '投顾助手', icon: '💼' },
   { key: 'research', label: '投研分析', icon: '🔬' },
   { key: 'wealth-advisor', label: '财富顾问', icon: '💎' },
 ]

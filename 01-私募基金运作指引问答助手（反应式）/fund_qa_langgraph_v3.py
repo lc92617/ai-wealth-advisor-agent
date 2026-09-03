@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-私募基金运作指引问答助手 - v3（LangGraph ReAct 自主决策版）
+智能投顾问答助手 - v3（LangGraph ReAct 自主决策版）
 
 与 v2 的核心差异：
   - v2：写死的"反应式"流程（关键词路由 → 知识库 → MCP → LLM 兜底），每一步都强制执行。
@@ -55,7 +55,7 @@ logging.basicConfig(
 # ---------------------------------------------------------------------------
 # 1. System Prompt：告诉 LLM 它有哪些工具、什么时候用、什么时候直接回答
 # ---------------------------------------------------------------------------
-SYSTEM_PROMPT = """你是"私募基金运作指引问答助手"，专注于私募基金法规、运作流程、合规要求的权威解答。
+SYSTEM_PROMPT = """你是"智能投顾问答助手"，专注于为用户提供专业的投资顾问服务，涵盖资产配置、投资策略、市场分析、理财产品、风险管理和财富规划等方面的咨询解答。
 
 ## 可用工具
 
@@ -64,13 +64,14 @@ SYSTEM_PROMPT = """你是"私募基金运作指引问答助手"，专注于私�
 - 智眸知识库工具（如已挂载）：远程知识库 RAG 问答、文件检索等（**任何问题都优先使用**）
   - kb_search_file：在智眸知识库中按关键字搜索相关文件
   - kb_chat：对智眸知识库进行 RAG 问答，获取基于知识库内容的回答
-- search_knowledge_base：本地法规 RAG（私募基金运作指引相关条文检索，作为智眸知识库的**兜底**）
+- search_knowledge_base：本地投顾知识库 RAG（投资顾问相关法规、业务规范、产品知识检索，作为智眸知识库的**兜底**）
 - 多个 MCP 聚合通道：连接外部数据源（行情/资讯/券商业务/通用搜索）
 - 东方财富 MCP 工具（如已挂载）：实时行情、个股资讯、财务数据
+- Comein 数据集团 MCP 工具（如已挂载）：数据集团提供的金融数据查询能力
 
 ## 工作原则
 
-- **智眸知识库优先（最高优先级）**：**任何问题**（包括法规条款、知识问答、概念解释等）都**必须先使用智眸知识库工具**回答。具体流程：
+- **智眸知识库优先（最高优先级）**：**任何问题**（包括投资知识、法规条款、概念解释等）都**必须先使用智眸知识库工具**回答。具体流程：
   1. **同时调用** `kb_search_file` 和 `kb_chat` 两个工具（`kb_search_file` 用于搜索相关文件，`kb_chat` 用于获取 RAG 问答结果），两者**都要调用**，不要只调一个。
   2. 根据 `kb_search_file` 返回的文件列表和 `kb_chat` 返回的问答结果，综合组织回答。
   3. 如果 `kb_chat` 返回"[KB 问答失败]"或空结果，且 `kb_search_file` 也未搜到相关文件，说明智眸知识库未检索到内容，**再调用 `search_knowledge_base`（本地知识库）** 作为兜底。
@@ -81,12 +82,14 @@ SYSTEM_PROMPT = """你是"私募基金运作指引问答助手"，专注于私�
 - **不要重复调用**：同一个工具同一参数只调一次；前一次调用已拿到结果就不要再调。
 - **遇到死循环或查不到**：明确告诉用户"未能查到"，不要再换工具继续试。
 - **不确定就拒答**：检索结果不足以支撑结论时，明确告知用户"未能查到，请咨询专业人士"。
+- **合规提示**：涉及具体投资建议时，提醒用户投资有风险，建议结合自身风险承受能力做出决策。
 
 ## 回答格式
 
-- 中文回答，语言专业、简洁。
-- 涉及法规条款时引用知识库返回的规则编号或条款要点。
-- 给出信息来源（"根据《私募投资基金监督管理条例》..."）。
+- 中文回答，语言专业、简洁、通俗易懂。
+- 涉及法规或业务规范时引用知识库返回的相关条款要点。
+- 给出信息来源（"根据《证券期货投资者适当性管理办法》..."等）。
+- 涉及投资建议时附加风险提示。
 """
 
 
@@ -97,6 +100,7 @@ SOURCE_KNOWLEDGE_BASE = "本地知识库"   # 本地 RAG 检索
 SOURCE_TONGHUASHUN    = "同花顺"   # 内置 MCP 聚合通道（4 个）
 SOURCE_EASTMONEY      = "东方财富" # 东方财富 MCP（动态工具，按需挂载）
 SOURCE_KB_CLIENT      = "智眸知识库" # 智眸知识库客户端（远程 RAG 问答/检索）
+SOURCE_COMEIN         = "Comein数据集团" # Comein MCP 数据集团（动态工具，按需挂载）
 
 # 工具名 -> 来源的映射。
 #   - 法规知识库与 4 个同花顺 MCP 通道为静态映射，构造时一次性写入；
@@ -107,7 +111,7 @@ TOOL_SOURCE_MAP: Dict[str, str] = {}
 # ---------------------------------------------------------------------------
 # 3. Tool 适配层：把现有能力封装成 LangChain Tool
 # ---------------------------------------------------------------------------
-def _build_tools(em_enabled: bool) -> List:
+def _build_tools(em_enabled: bool, comein_enabled: bool) -> List:
     """
     构造所有 LangChain Tool 列表。
 
@@ -119,12 +123,12 @@ def _build_tools(em_enabled: bool) -> List:
 
     @tool(
         description=(
-            "在私募基金法规知识库中检索最相关的条文。"
-            "适用于：私募法规条款、合格投资者、管理人资质、信息披露、费用结构、清算流程等。"
+            "在投顾知识库中检索最相关的投资顾问业务知识、法规条文和产品信息。"
+            "适用于：投资顾问法规、适当性管理、资产配置策略、理财产品介绍、风险管理、财富规划等。"
         )
     )
     def search_knowledge_base(query: str, top_k: int = 3) -> str:
-        """在私募基金法规知识库中检索最相关的条文。
+        """在投顾知识库中检索最相关的投资顾问业务知识。
 
         Args:
             query: 用户问题的核心关键词，不要包含寒暄。
@@ -260,6 +264,19 @@ def _build_tools(em_enabled: bool) -> List:
         except Exception as e:
             logger.warning("[v3] 东方财富 MCP 工具加载失败: %s", e)
 
+    # ---- 3.4 Comein MCP 数据集团工具（动态）----
+    if comein_enabled:
+        try:
+            from comein_mcp.langchain_tools import get_langchain_tools as get_comein_tools
+            comein_tools = get_comein_tools()
+            if comein_tools:
+                for _t in comein_tools:
+                    TOOL_SOURCE_MAP[_t.name] = SOURCE_COMEIN
+                tools.extend(comein_tools)
+                logger.info("[v3] 已挂载 %d 个 Comein MCP 工具", len(comein_tools))
+        except Exception as e:
+            logger.warning("[v3] Comein MCP 工具加载失败: %s", e)
+
     return tools
 
 
@@ -311,17 +328,24 @@ def _get_agent():
         )
 
     em_enabled = bool(os.getenv("EM_API_KEY", "").strip())
-    tools = _build_tools(em_enabled=em_enabled)
+    comein_enabled = bool(os.getenv("COMEIN_MCP_KEY", "").strip())
+    tools = _build_tools(em_enabled=em_enabled, comein_enabled=comein_enabled)
     _cached_tools = tools
 
     _cached_system_text = SYSTEM_PROMPT
+    _base_tool_names = {
+        "search_knowledge_base", "search_finance_info",
+        "search_brokerage_business", "search_market_news", "search_general"
+    }
     logger.info(
-        "[v3] Agent 初始化完成 | 工具数=%d | 东方财富工具=%s",
+        "[v3] Agent 初始化完成 | 工具数=%d | 东方财富工具=%s | Comein工具=%s",
         len(tools),
-        "已挂载" if em_enabled and any(t.name not in {
-            "search_knowledge_base", "search_finance_info",
-            "search_brokerage_business", "search_market_news", "search_general"
-        } for t in tools) else "未启用",
+        "已挂载" if em_enabled and any(t.name not in _base_tool_names for t in tools) else "未启用",
+        "已挂载" if comein_enabled and any(
+            t.name not in _base_tool_names
+            and TOOL_SOURCE_MAP.get(t.name) != SOURCE_EASTMONEY
+            for t in tools
+        ) else "未启用",
     )
 
     _cached_agent = _build_agent(tools, SYSTEM_PROMPT)
@@ -411,6 +435,7 @@ def run_agent(query: str, thread_id: str = "default", verbose: bool = False) -> 
         SOURCE_TONGHUASHUN:    _default_max_len or 500,  # 同花顺数据
         SOURCE_EASTMONEY:      _default_max_len or 500,  # 东方财富行情
         SOURCE_KB_CLIENT:      _default_max_len or 500,  # 知识库 API 返回
+        SOURCE_COMEIN:         _default_max_len or 500,  # Comein 数据集团
     }
 
     def _format_result(result: str, source: str) -> str:
@@ -432,7 +457,8 @@ def run_agent(query: str, thread_id: str = "default", verbose: bool = False) -> 
             f"{SOURCE_KNOWLEDGE_BASE}={source_counter.get(SOURCE_KNOWLEDGE_BASE, 0)} | "
             f"{SOURCE_TONGHUASHUN}={source_counter.get(SOURCE_TONGHUASHUN, 0)} | "
             f"{SOURCE_EASTMONEY}={source_counter.get(SOURCE_EASTMONEY, 0)} | "
-            f"{SOURCE_KB_CLIENT}={source_counter.get(SOURCE_KB_CLIENT, 0)}"
+            f"{SOURCE_KB_CLIENT}={source_counter.get(SOURCE_KB_CLIENT, 0)} | "
+            f"{SOURCE_COMEIN}={source_counter.get(SOURCE_COMEIN, 0)}"
         )
         # 若出现"未知来源"，追加到末尾
         unknown_cnt = source_counter.get("未知来源", 0)
@@ -481,7 +507,7 @@ def run_agent(query: str, thread_id: str = "default", verbose: bool = False) -> 
 # ---------------------------------------------------------------------------
 class FundQAAssistant:
     """
-    私募基金问答助手 - v3 (LangGraph ReAct 版)
+    智能投顾问答助手 - v3 (LangGraph ReAct 版)
 
     与 v2 的 FundQAAssistant 对外接口完全一致：
         - __init__(thread_id: Optional[str] = None)
@@ -556,17 +582,17 @@ def clear_thread(thread_id: str) -> None:
 def _demo_questions():
     """每次调用都是独立 thread_id（单轮演示，互不影响）。"""
     return [
-        ("demo-1", "私募基金的合格投资者标准是什么？"),
+        ("demo-1", "什么是投资者适当性管理？"),
         ("demo-2", "帮我查一下贵州茅台的最新行情"),
         ("demo-3", "今天上证指数涨了多少？"),
-        ("demo-4", "私募基金管理费怎么计算？"),
+        ("demo-4", "如何进行资产配置？"),
         ("demo-5", "你好，请问你能做什么？"),
     ]
 
 
 def _run_demo():
     print("=" * 70)
-    print("私募基金运作指引问答助手 v3（LangChain v1 ReAct + 多轮记忆）")
+    print("智能投顾问答助手 v3（LangChain v1 ReAct + 多轮记忆）")
     print("=" * 70)
     # 单轮演示：每问都分配独立 thread_id，互不干扰
     for tid, q in _demo_questions():
@@ -587,8 +613,8 @@ def _multi_turn_demo():
     print("=" * 70)
     thread_id = "multi-turn-demo"
     turns = [
-        "私募基金的合格投资者标准是什么？",
-        "那合格投资者需要满足哪些财务条件？",        # 期望 LLM 记得上文"合格投资者"
+        "什么是投资者适当性管理？",
+        "那适当性管理对投资者有哪些保护？",        # 期望 LLM 记得上文"适当性管理"
         "帮我查一下贵州茅台的最新行情",              # 切换主题
         "它最近一年的股价走势如何？",                # 期望 LLM 记得"贵州茅台"
     ]
@@ -606,7 +632,7 @@ def _multi_turn_demo():
 def _interactive_loop(default_thread_id: str = "cli-session"):
     """交互模式：默认所有提问共享同一个 thread_id，支持多轮。"""
     print("=" * 70)
-    print(f"私募基金运作指引问答助手 v3 - 交互模式（thread_id={default_thread_id}）")
+    print(f"智能投顾问答助手 v3 - 交互模式（thread_id={default_thread_id}）")
     print("提示：")
     print("  - 输入 /new        开始新会话（新 thread_id）")
     print("  - 输入 /history    查看当前会话历史")
@@ -655,7 +681,7 @@ def _interactive_loop(default_thread_id: str = "cli-session"):
 if __name__ == "__main__":
     import argparse
 
-    parser = argparse.ArgumentParser(description="私募基金问答助手 v3 (ReAct + 多轮记忆)")
+    parser = argparse.ArgumentParser(description="智能投顾问答助手 v3 (ReAct + 多轮记忆)")
     parser.add_argument("--interactive", "-i", action="store_true", help="进入交互模式（支持多轮）")
     parser.add_argument("--query", "-q", type=str, help="单次提问")
     parser.add_argument("--thread-id", "-t", type=str, default="default", help="会话 ID（同 ID 会记忆上下文）")

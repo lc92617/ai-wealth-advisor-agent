@@ -9,10 +9,10 @@ import { MessageSkeleton } from './Skeleton'
 /** 各Tab的快捷提问示例 */
 const examplePrompts: Record<string, string[]> = {
   'fund-qa': [
-    '合格投资者标准是什么？',
-    '私募基金有哪些费用？',
-    '风险等级如何划分？',
-    '信息披露有哪些要求？',
+    '什么是投资者适当性管理？',
+    '如何进行资产配置？',
+    '理财产品有哪些风险等级？',
+    '什么是基金定投策略？',
   ],
   research: [
     '新能源汽车行业投资机会',
@@ -38,13 +38,13 @@ interface Props {
 
 const SCENE_GUIDES = {
   'fund-qa': {
-    title: '私募基金合规问答',
-    desc: '基于22条核心规则的智能匹配问答，快速获取法规合规指引',
+    title: '智能投顾问答',
+    desc: '基于投顾知识库的智能问答，提供投资顾问、资产配置、理财产品等专业咨询',
     icon: Search,
     color: 'text-blue-500',
     bg: 'bg-blue-50',
-    suits: ['合规投资人条件查询', '基金设立与募集要求', '信息披露规定', '投资范围与限制'],
-    notSuits: ['投资策略分析', '基金产品推荐', '实时行情查询'],
+    suits: ['投资顾问业务咨询', '资产配置策略', '理财产品知识', '风险管理建议'],
+    notSuits: ['实时行情查询', '具体基金产品推荐', '市场行情预测'],
   },
   research: {
     title: '智能投研分析',
