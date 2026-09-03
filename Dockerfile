@@ -22,17 +22,11 @@ RUN pip install --no-cache-dir -i https://pypi.tuna.tsinghua.edu.cn/simple \
     -r requirements.txt
 
 # 复制后端代码
-COPY web_api.py .
-COPY api.py .
-COPY config.py .
-COPY mcp_client.py .
-COPY main.py .
-COPY db.py .
-COPY auth.py .
-COPY llm_factory.py .
-#COPY .env.example .env
-# 复制东方财富MCP
-COPY eastmoney_mcp "./eastmoney_mcp"
+COPY *.py ./
+# 复制MCP及知识库客户端（各自有同名config.py，必须按目录复制避免覆盖）
+COPY eastmoney_mcp ./eastmoney_mcp
+COPY comein_mcp ./comein_mcp
+COPY knowledge_base_client ./knowledge_base_client
 
 # 复制三个子系统
 COPY "01-私募基金运作指引问答助手（反应式）" "./01-私募基金运作指引问答助手（反应式）"

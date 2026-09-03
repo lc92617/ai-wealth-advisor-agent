@@ -36,6 +36,11 @@ sys.path.insert(0, os.path.join(BASE_DIR, "03-投顾AI助手（混合式）"))
 # 导入共享数据库模块（替换原有JSON DataStore）
 import db
 
+# 顶部导入各助手模块，确保模块加载时即完成初始化（启动时加载，非懒加载）
+from fund_qa_langgraph_v3 import FundQAAssistant as FundQAAssistantV3
+from deliberative_research_langgraph import create_research_agent_workflow, run_research_agent_stream
+from hybrid_wealth_advisor_langgraph import run_wealth_advisor
+
 # ========== 统一配置管理 ==========
 # Settings 类和 settings 单例从 settings.py 导入，与 main.py 共享同一套配置
 from settings import Settings, settings
@@ -316,7 +321,6 @@ def get_fund_qa_assistant(thread_id: Optional[str] = None):
 
     if version == "v3":
         logger.info("[fund-qa] 加载 v3 版本（LangGraph ReAct 自主决策）")
-        from fund_qa_langgraph_v3 import FundQAAssistant as FundQAAssistantV3
         _fund_qa_assistant = FundQAAssistantV3(thread_id=thread_id)
     elif version == "v2":
         logger.info("[fund-qa] 加载 v2 版本（反应式硬编码流程，thread_id 忽略）")
@@ -337,7 +341,6 @@ def get_research_workflow():
     """
     global _research_workflow
     if _research_workflow is None:
-        from deliberative_research_langgraph import create_research_agent_workflow
         _research_workflow = create_research_agent_workflow()
     return _research_workflow
 
@@ -659,7 +662,6 @@ async def wealth_advisor(request: WealthAdvisorRequest, api_key: str = Depends(v
     智能路由：简单查询快速响应，复杂查询深度分析
     """
     try:
-        from hybrid_wealth_advisor_langgraph import run_wealth_advisor
         result = await asyncio.wait_for(
             asyncio.to_thread(run_wealth_advisor, request.query, request.customer_id, request.thread_id),
             timeout=settings.request_timeout
@@ -860,7 +862,6 @@ async def wealth_advisor_stream(
 
     async def generate():
         try:
-            from hybrid_wealth_advisor_langgraph import run_wealth_advisor
             # 先发送处理模式提示
             yield f"data: {json.dumps({'status': 'processing', 'message': '正在分析您的问题...'}, ensure_ascii=False)}\n\n"
 
@@ -907,7 +908,6 @@ async def research_stream(
     支持多轮对话：传入 thread_id 可保持上下文记忆
     """
     from fastapi.responses import StreamingResponse
-    from deliberative_research_langgraph import run_research_agent_stream
 
     async def generate():
         report_text = ""

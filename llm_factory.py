@@ -34,7 +34,7 @@
   LLM_MODEL_NAME=moonshot-v1-8k
 """
 import logging
-from typing import Optional
+from typing import Optional, cast
 from langchain_openai import ChatOpenAI
 from langchain_core.language_models import BaseChatModel
 
@@ -46,18 +46,15 @@ logger = logging.getLogger(__name__)
 _llm_instance: Optional[BaseChatModel] = None
 
 
-def get_llm(model_name: str = None) -> BaseChatModel:
+def _init_llm() -> BaseChatModel:
     """
-    获取LLM实例（全局单例，延迟初始化）
+    创建并返回LLM实例（启动时立即调用）
 
     通过共享配置 settings 读取模型提供商信息，支持所有OpenAI兼容API的模型服务。
-    :param model_name: 可选，覆盖配置中的模型名称
     :return: ChatOpenAI LLM实例
     :raises ValueError: 未配置API_KEY时抛出
     """
     global _llm_instance
-    if _llm_instance is not None:
-        return _llm_instance
 
     api_key = settings.llm_api_key or settings.dashscope_api_key
     if not api_key:
@@ -70,28 +67,46 @@ def get_llm(model_name: str = None) -> BaseChatModel:
         )
 
     base_url = settings.llm_base_url
-    resolved_model = model_name or settings.llm_model_name
+    resolved_model = settings.llm_model_name
     temperature = settings.llm_temperature
     timeout = settings.llm_timeout
 
-    _llm_instance = ChatOpenAI(
+    instance = ChatOpenAI(
         model=resolved_model,
         api_key=api_key,
         base_url=base_url,
         temperature=temperature,
         timeout=timeout,
+        # 禁用并行工具调用：部分 OpenAI 兼容 API（如通义千问 DashScope）
+        # 在并行工具调用时对 ToolMessage 顺序校验严格，容易触发
+        # "tool call result does not follow tool call (2013)" 错误。
+        model_kwargs={"parallel_tool_calls": False},
     )
+    _llm_instance = instance
     logger.info("LLM实例初始化完成: model=%s, base_url=%s", resolved_model, base_url)
-    return _llm_instance
+    return instance
+
+
+def get_llm() -> BaseChatModel:
+    """
+    获取LLM实例（全局单例，启动时已初始化）
+
+    :return: ChatOpenAI LLM实例
+    :raises ValueError: 未配置API_KEY时抛出
+    """
+    return cast(BaseChatModel, _llm_instance)
 
 
 def reset_llm():
     """
-    重置LLM实例（主要用于测试环境切换模型）
+    重置LLM实例（主要用于测试环境切换模型），重新初始化
     """
-    global _llm_instance
-    _llm_instance = None
+    _init_llm()
     logger.info("LLM实例已重置")
+
+
+# 启动时立即初始化LLM实例
+_init_llm()
 
 
 def is_llm_available() -> bool:
