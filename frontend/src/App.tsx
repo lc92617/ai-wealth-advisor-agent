@@ -7,7 +7,7 @@ import SettingsPanel from './components/SettingsPanel'
 import LoginPanel from './components/LoginPanel'
 import ConversationHistory from './components/ConversationHistory'
 import { useChatStore, type ResearchStage } from './store'
-import { fundQA, researchStream, wealthAdvisor, getCurrentUser, loadThreadMessages, type AuthUser } from './api'
+import { fundQA, researchStream, wealthAdvisor, wealthKB, getCurrentUser, loadThreadMessages, type AuthUser } from './api'
 import { useKeyboardShortcuts } from './hooks/useKeyboardShortcuts'
 
 const ALL_STAGES: ResearchStage[] = [
@@ -74,6 +74,9 @@ export default function App() {
 
         if (activeTab === 'fund-qa') {
           const res = await fundQA(message, threadId, apiKey || undefined, controller.signal)
+          response = res.answer
+        } else if (activeTab === 'wealth-kb') {
+          const res = await wealthKB(message, threadId, apiKey || undefined, controller.signal)
           response = res.answer
         } else if (activeTab === 'research') {
           setStreaming(true)
@@ -171,7 +174,7 @@ export default function App() {
       try {
         const msgs = await loadThreadMessages(threadId)
         // 切换到对应Tab
-        if (tabType === 'fund-qa' || tabType === 'research' || tabType === 'wealth-advisor') {
+        if (tabType === 'fund-qa' || tabType === 'research' || tabType === 'wealth-advisor' || tabType === 'wealth-kb') {
           setActiveTab(tabType)
         }
         // 加载消息（带ID和时间戳）

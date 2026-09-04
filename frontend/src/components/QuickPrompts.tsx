@@ -18,6 +18,12 @@ const prompts: Record<TabType, string[]> = {
     '什么是ETF？',
     '退休规划建议',
   ],
+  'wealth-kb': [
+    '什么是公募基金？',
+    '量化私募的投资策略有哪些？',
+    '什么是银行理财净值化？',
+    '保险产品的主要分类是什么？',
+  ],
 }
 
 interface Props {

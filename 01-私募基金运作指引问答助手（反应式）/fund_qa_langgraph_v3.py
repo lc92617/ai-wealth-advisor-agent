@@ -5,14 +5,14 @@
 
 与 v2 的核心差异：
   - v2：写死的"反应式"流程（关键词路由 → 知识库 → MCP → LLM 兜底），每一步都强制执行。
-  - v3：基于 LangGraph 的 ReAct 模式，把所有能力（RAG 知识库、MCP 工具、东方财富 MCP）
+  - v3：基于 LangGraph 的 ReAct 模式，把所有能力（MCP 工具、东方财富 MCP）
     全部暴露为 LangChain Tool，由 LLM 自主决定：
         · 是否调用工具
         · 调用哪个 / 哪几个工具
         · 何时停止并给出最终答案
 
 实现要点：
-  1. 把 KnowledgeBase / McpClient / EastMoneyMcpClient 统一封装成 LangChain Tool。
+  1. 把 McpClient / EastMoneyMcpClient 统一封装成 LangChain Tool。
   2. 用 LangGraph 官方 create_react_agent 一行构造 ReAct 循环。
   3. 保留 v2 的 System Prompt 设计，但更明确告诉 LLM 工具的用途与何时调用。
 
@@ -38,7 +38,6 @@ from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.errors import GraphRecursionError
 
-from knowledge_base import get_knowledge_base
 from llm_factory import get_llm, is_llm_available
 from mcp_client import McpClient
 
@@ -63,7 +62,6 @@ SYSTEM_PROMPT = """你是"智能投顾问答助手"，专注于为用户提供�
 
 ## 工作原则
 
-- **智眸知识库优先（最高优先级）**：**任何问题**（包括投资知识、法规条款、概念解释等）都**必须先调用 `kb_chat`** 获取 RAG 问答结果。如果 `kb_chat` 返回"[KB 问答失败]"或空结果，**再调用 `search_knowledge_base`（本地知识库）** 作为兜底。
 - **真实数据优先**：用户问实时行情/新闻时，调用对应 MCP 工具，不要凭记忆编造数据。
 - **无需工具就别调**：寒暄、问候等问题，可直接回答，不浪费工具调用。
 - **不要重复调用**：同一个工具同一参数只调一次；前一次调用已拿到结果就不要再调。
@@ -74,8 +72,7 @@ SYSTEM_PROMPT = """你是"智能投顾问答助手"，专注于为用户提供�
 ## 回答格式
 
 - 中文回答，语言专业、简洁、通俗易懂。
-- 涉及法规或业务规范时引用知识库返回的相关条款要点。
-- 给出信息来源（"根据《证券期货投资者适当性管理办法》..."等）。
+- 涉及法规或业务规范时基于自身专业知识谨慎作答，注明仅供参考，建议以官方发布为准。
 - 涉及投资建议时附加风险提示。
 """
 
@@ -83,10 +80,8 @@ SYSTEM_PROMPT = """你是"智能投顾问答助手"，专注于为用户提供�
 # ---------------------------------------------------------------------------
 # 2. 工具来源标签：用于日志分类的"MCP 来源"标识
 # ---------------------------------------------------------------------------
-SOURCE_KNOWLEDGE_BASE = "本地知识库"   # 本地 RAG 检索
 SOURCE_TONGHUASHUN    = "同花顺"   # 内置 MCP 聚合通道（4 个）
 SOURCE_EASTMONEY      = "东方财富" # 东方财富 MCP（动态工具，按需挂载）
-SOURCE_KB_CLIENT      = "智眸知识库" # 智眸知识库客户端（远程 RAG 问答/检索）
 SOURCE_COMEIN         = "Comein数据集团" # Comein MCP 数据集团（动态工具，按需挂载）
 
 
@@ -162,35 +157,7 @@ class FundQAAssistant:
         em_enabled = bool(os.getenv("EM_API_KEY", "").strip())
         comein_enabled = bool(os.getenv("COMEIN_MCP_KEY", "").strip())
 
-        # ---- 3.1 法规知识库（RAG）----
-        kb = get_knowledge_base()
-
-        @tool(
-            description=(
-                "在投顾知识库中检索最相关的投资顾问业务知识、法规条文和产品信息。"
-                "适用于：投资顾问法规、适当性管理、资产配置策略、理财产品介绍、风险管理、财富规划等。"
-            )
-        )
-        def search_knowledge_base(query: str, top_k: int = 3) -> str:
-            """在投顾知识库中检索最相关的投资顾问业务知识。
-
-            Args:
-                query: 用户问题的核心关键词，不要包含寒暄。
-                top_k: 返回的最相关文档数，默认 3。
-            """
-            results = kb.search(query, top_k=max(1, min(int(top_k), 5)))
-            if not results:
-                return "[知识库] 未检索到相关条文。"
-            lines = ["[知识库] 检索到以下相关条文："]
-            for i, doc in enumerate(results, 1):
-                lines.append(
-                    f"\n--- 第{i}条 [{doc.get('id')}] {doc.get('category')} - {doc.get('title')} ---"
-                )
-                lines.append(doc.get("content", ""))
-                lines.append(f"相关关键词：{', '.join(doc.get('keywords', []))}")
-            return "\n".join(lines)
-
-        # ---- 3.2 MCP 客户端（基于关键词路由的聚合通道）----
+        # ---- 3.1 MCP 客户端（基于关键词路由的聚合通道）----
         mcp = McpClient()
 
         def _safe_mcp_search(tool_type: str, query: str) -> str:
@@ -257,7 +224,6 @@ class FundQAAssistant:
             return _safe_mcp_search("search", query)
 
         tools: List = [
-            search_knowledge_base,
             search_finance_info,
             search_brokerage_business,
             search_market_news,
@@ -265,8 +231,6 @@ class FundQAAssistant:
         ]
 
         # ---- 来源映射集中注册（一次性写入，后续 Agent 运行期只读）----
-        # 知识库（本地 RAG）
-        cls._tool_source_map[search_knowledge_base.name] = SOURCE_KNOWLEDGE_BASE
         # 同花顺内置 MCP 聚合通道（4 个）
         for _t in (
             search_finance_info,
@@ -276,25 +240,7 @@ class FundQAAssistant:
         ):
             cls._tool_source_map[_t.name] = SOURCE_TONGHUASHUN
 
-        # ---- 3.2b 智眸知识库客户端（远程 RAG 问答 / 检索）----
-        try:
-            from knowledge_base_client import get_langchain_tools as get_kb_client_tools
-            _KB_RETRIEVAL_TOOL_NAMES = {"kb_chat"}
-            kb_client_tools = [
-                t for t in get_kb_client_tools()
-                if t.name in _KB_RETRIEVAL_TOOL_NAMES
-            ]
-            if kb_client_tools:
-                for _t in kb_client_tools:
-                    cls._tool_source_map[_t.name] = SOURCE_KB_CLIENT
-                tools.extend(kb_client_tools)
-                logger.info("[v3] 已挂载 %d 个智眸知识库检索工具: %s",
-                            len(kb_client_tools),
-                            [t.name for t in kb_client_tools])
-        except Exception as e:
-            logger.warning("[v3] 智眸知识库工具加载失败: %s", e)
-
-        # ---- 3.3 东方财富 MCP 工具（动态）----
+        # ---- 3.2 东方财富 MCP 工具（动态）----
         if em_enabled:
             try:
                 from eastmoney_mcp.langchain_tools import get_langchain_tools
@@ -308,7 +254,7 @@ class FundQAAssistant:
             except Exception as e:
                 logger.warning("[v3] 东方财富 MCP 工具加载失败: %s", e)
 
-        # ---- 3.4 Comein MCP 数据集团工具（动态）----
+        # ---- 3.3 Comein MCP 数据集团工具（动态）----
         if comein_enabled:
             try:
                 from comein_mcp.langchain_tools import get_langchain_tools as get_comein_tools
@@ -360,7 +306,7 @@ class FundQAAssistant:
         em_enabled = bool(os.getenv("EM_API_KEY", "").strip())
         comein_enabled = bool(os.getenv("COMEIN_MCP_KEY", "").strip())
         _base_tool_names = {
-            "search_knowledge_base", "search_finance_info",
+            "search_finance_info",
             "search_brokerage_business", "search_market_news", "search_general"
         }
         logger.info(

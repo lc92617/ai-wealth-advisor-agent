@@ -201,6 +201,12 @@ export interface WealthAdvisorResponse {
   error?: string
 }
 
+export interface WealthKBResponse {
+  query: string
+  answer: string
+  sources?: Array<Record<string, unknown>>
+}
+
 export async function fundQA(query: string, threadId?: string, apiKey?: string, signal?: AbortSignal): Promise<FundQAResponse> {
   const res = await fetchWithTimeout(`${API_BASE}/fund-qa`, {
     method: 'POST',
@@ -247,6 +253,25 @@ export async function wealthAdvisor(
     method: 'POST',
     headers: getHeaders(apiKey),
     body: JSON.stringify({ query, customer_id: customerId, thread_id: threadId }),
+    signal,
+  })
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: '请求失败' }))
+    throw new Error(err.detail || `HTTP ${res.status}`)
+  }
+  return res.json()
+}
+
+export async function wealthKB(
+  query: string,
+  threadId?: string,
+  apiKey?: string,
+  signal?: AbortSignal,
+): Promise<WealthKBResponse> {
+  const res = await fetchWithTimeout(`${API_BASE}/wealth-kb`, {
+    method: 'POST',
+    headers: getHeaders(apiKey),
+    body: JSON.stringify({ query, thread_id: threadId || null }),
     signal,
   })
   if (!res.ok) {

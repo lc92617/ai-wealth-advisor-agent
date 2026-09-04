@@ -71,6 +71,7 @@ export default function ConversationHistory({ isOpen, onClose, onSelectThread }:
       case 'fund-qa': return '投顾助手'
       case 'research': return '投研分析'
       case 'wealth-advisor': return '财富顾问'
+      case 'wealth-kb': return '财富智库'
       default: return type
     }
   }
@@ -97,6 +98,7 @@ export default function ConversationHistory({ isOpen, onClose, onSelectThread }:
     }
     if (thread.tab_type === 'fund-qa') return '投顾问答'
     if (thread.tab_type === 'research') return '投研分析报告'
+    if (thread.tab_type === 'wealth-kb') return '财富智库问答'
     return '财富管理咨询'
   }
 

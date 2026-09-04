@@ -32,6 +32,7 @@ sys.path.insert(0, BASE_DIR)
 sys.path.insert(0, os.path.join(BASE_DIR, "01-私募基金运作指引问答助手（反应式）"))
 sys.path.insert(0, os.path.join(BASE_DIR, "02-智能投研助手（深思熟虑）"))
 sys.path.insert(0, os.path.join(BASE_DIR, "03-投顾AI助手（混合式）"))
+sys.path.insert(0, os.path.join(BASE_DIR, "04-财富知识库（知识库）"))
 
 # 导入共享数据库模块（替换原有JSON DataStore）
 import db
@@ -40,6 +41,7 @@ import db
 from fund_qa_langgraph_v3 import FundQAAssistant as FundQAAssistantV3
 from deliberative_research_langgraph import create_research_agent_workflow, run_research_agent_stream
 from hybrid_wealth_advisor_langgraph import run_wealth_advisor
+from wealth_kb_langgraph import WealthKBAssistant as WealthKBAssistantV1
 
 # ========== 统一配置管理 ==========
 # Settings 类和 settings 单例从 settings.py 导入，与 main.py 共享同一套配置
@@ -264,6 +266,19 @@ class HealthResponse(BaseModel):
     version: str = Field(..., description="系统版本")
 
 
+class WealthKBRequest(BaseModel):
+    """财富知识库问答请求"""
+    query: str = Field(..., description="用户查询问题", min_length=1, max_length=1000)
+    thread_id: Optional[str] = Field(default=None, description="对话线程ID，传入此参数启用多轮对话记忆")
+
+
+class WealthKBResponse(BaseModel):
+    """财富知识库问答响应"""
+    query: str = Field(..., description="用户查询问题")
+    answer: str = Field(..., description="回答内容")
+    sources: Optional[List[dict]] = Field(default=None, description="知识库引用来源")
+
+
 class CustomerProfileCreate(BaseModel):
     """创建客户画像请求"""
     customer_id: str = Field(..., description="客户ID", min_length=1, max_length=50)
@@ -294,6 +309,7 @@ class CustomerProfileResponse(BaseModel):
 
 _fund_qa_assistant = None
 _research_workflow = None
+_wealth_kb_assistant = None
 
 
 def get_fund_qa_assistant(thread_id: Optional[str] = None):
@@ -343,6 +359,22 @@ def get_research_workflow():
     if _research_workflow is None:
         _research_workflow = create_research_agent_workflow()
     return _research_workflow
+
+
+def get_wealth_kb_assistant(thread_id: Optional[str] = None):
+    """
+    获取财富知识库问答助手实例（懒加载，单例）
+
+    基于 LangGraph ReAct，LLM 自主调用智眸知识库检索工具回答问题；
+    通过 thread_id 透传给底层 ReAct Agent 实现多轮记忆。
+
+    :param thread_id: 会话线程ID
+    """
+    global _wealth_kb_assistant
+    if _wealth_kb_assistant is None:
+        logger.info("[wealth-kb] 加载财富知识库问答助手（LangGraph ReAct + 智眸知识库）")
+        _wealth_kb_assistant = WealthKBAssistantV1(thread_id=thread_id)
+    return _wealth_kb_assistant
 
 
 # ========== API路由（v1版本） ==========
@@ -700,6 +732,51 @@ async def wealth_advisor(request: WealthAdvisorRequest, api_key: str = Depends(v
         raise HTTPException(status_code=500, detail=f"财富顾问处理出错: {str(e)}")
 
 
+@app.post("/api/v1/wealth-kb", response_model=WealthKBResponse, tags=["财富知识库问答"])
+async def wealth_kb(request: WealthKBRequest, api_key: str = Depends(verify_api_key)):
+    """
+    财富知识库问答接口
+    基于智眸知识库的智能问答，支持多轮对话：传入 thread_id 可保持上下文记忆
+    """
+    try:
+        # 多轮对话上下文：获取同一线程的历史对话
+        context_messages = []
+        if request.thread_id:
+            try:
+                history = db.get_conversation_history(request.thread_id)
+                context_messages = [(m["role"], m["content"]) for m in history[-4:]]
+            except Exception as e:
+                logger.debug("获取财富知识库上下文失败: %s", str(e))
+
+        assistant = get_wealth_kb_assistant(thread_id=request.thread_id)
+        # 构建带上下文的查询
+        if context_messages:
+            context_str = "\n".join([f"[{r}]: {c[:200]}" for r, c in context_messages])
+            full_query = f"对话历史：\n{context_str}\n\n当前问题：{request.query}"
+        else:
+            full_query = request.query
+
+        result = await asyncio.wait_for(
+            asyncio.to_thread(assistant.run, full_query, request.thread_id),
+            timeout=settings.request_timeout
+        )
+        answer = result.get("answer") or "未生成回答"
+        # 持久化对话记录（复用传入的 thread_id 或生成新ID）
+        thread_id = request.thread_id or f"wealth-kb-{datetime.now().strftime('%Y%m%d%H%M%S')}"
+        db.save_conversation(thread_id=thread_id, role="user", content=request.query, tab_type="wealth-kb")
+        db.save_conversation(thread_id=thread_id, role="assistant", content=answer, tab_type="wealth-kb")
+        return WealthKBResponse(query=request.query, answer=answer)
+    except asyncio.TimeoutError:
+        logger.error("财富知识库问答超时: query=%s", request.query[:50])
+        raise HTTPException(status_code=504, detail="财富知识库问答处理超时，请稍后重试")
+    except ValueError as e:
+        logger.error("财富知识库问答ValueError: %s", str(e))
+        raise HTTPException(status_code=500, detail=str(e))
+    except Exception as e:
+        logger.error("财富知识库问答异常: %s", str(e))
+        raise HTTPException(status_code=500, detail=f"处理查询时出错: {str(e)}")
+
+
 # ========== 客户管理 & 对话管理端点 ==========
 
 @app.get("/api/v1/customers", tags=["客户管理"])
@@ -812,6 +889,12 @@ async def research_legacy(request: ResearchRequest, api_key: str = Depends(verif
 async def wealth_advisor_legacy(request: WealthAdvisorRequest, api_key: str = Depends(verify_api_key)):
     """兼容旧版API路径，建议使用 /api/v1/wealth-advisor"""
     return await wealth_advisor(request, api_key)
+
+
+@app.post("/api/wealth-kb", response_model=WealthKBResponse, tags=["财富知识库问答（兼容）"], deprecated=True)
+async def wealth_kb_legacy(request: WealthKBRequest, api_key: str = Depends(verify_api_key)):
+    """兼容旧版API路径，建议使用 /api/v1/wealth-kb"""
+    return await wealth_kb(request, api_key)
 
 
 # ========== SSE流式输出端点 ==========
