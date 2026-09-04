@@ -8,7 +8,7 @@
 进行多步骤分析和推理，生成投资观点和研究报告。
 
 核心流程：
-1. 感知：收集市场数据和信息
+1. 感知：通过进门（Comein）与东方财富（EastMoney）MCP 工具收集实时市场数据和信息
 2. 建模：构建内部世界模型，理解市场状态
 3. 推理：生成多个候选分析方案并模拟结果
 4. 决策：选择最优投资观点并形成报告
@@ -18,13 +18,19 @@
 import os
 import sys
 import json
+import time
+import uuid
 import logging
 from typing import Dict, List, Any, Literal, TypedDict, Optional, Union, Tuple
 from datetime import datetime
 
+from langchain.agents import create_agent
+from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.output_parsers import StrOutputParser, JsonOutputParser
 from pydantic import BaseModel, Field
+from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.errors import GraphRecursionError
 from langgraph.graph import StateGraph, END
 
 # 添加项目根目录到搜索路径以导入共享模块
@@ -100,6 +106,7 @@ class ResearchAgentState(TypedDict):
     
     # 处理状态
     perception_data: Optional[Dict[str, Any]]  # 感知阶段收集的数据
+    mcp_tool_calls_count: int  # 感知阶段实际调用的MCP工具次数
     world_model: Optional[Dict[str, Any]]  # 内部世界模型
     reasoning_plans: Optional[List[Dict[str, Any]]]  # 候选分析方案
     selected_plan: Optional[Dict[str, Any]]  # 选中的最优方案
@@ -118,6 +125,11 @@ PERCEPTION_PROMPT = """你是一个专业的投资研究分析师，请收集和
 研究主题: {research_topic}
 行业焦点: {industry_focus}
 时间范围: {time_horizon}
+
+已通过 MCP 工具（进门/东方财富）采集的实时市场数据：
+{market_data}
+
+请优先基于上述实时数据整理分析；数据未覆盖的部分再用你的专业知识和经验补充，并注明"基于专业知识推断"。
 
 请从以下几个方面进行市场感知：
 1. 市场概况和最新动态
@@ -240,21 +252,155 @@ REPORT_PROMPT = """你是一个专业的投资研究报告撰写人，请根据�
 报告应当专业、客观，同时提供足够的分析深度和洞见。
 """
 
-# 第一阶段：感知 - 收集市场数据和信息
-def perception(state: ResearchAgentState) -> ResearchAgentState:
-    """感知阶段：收集和整理市场数据和信息"""
+# ---------------------------------------------------------------------------
+# 感知阶段 MCP 工具（进门 Comein + 东方财富 EastMoney）
+# ---------------------------------------------------------------------------
+_perception_tools: Optional[List[Any]] = None
+_perception_tools_loaded = False
+_perception_collector = None
 
-    logger.info("1. 感知阶段：收集市场数据和信息...")
+
+def _load_perception_tools() -> List[Any]:
+    """懒加载感知阶段的 MCP 工具（进门 + 东方财富），进程内只加载一次。
+
+    任一 MCP 未配置（COMEIN_MCP_KEY / EM_API_KEY 缺失）或握手失败时，
+    对应工具列表为空，不影响主流程。
+    """
+    global _perception_tools, _perception_tools_loaded
+    if _perception_tools_loaded:
+        return _perception_tools or []
+    _perception_tools_loaded = True
+
+    tools: List[Any] = []
+    try:
+        from comein_mcp import get_langchain_tools as get_comein_tools
+        comein_tools = get_comein_tools()
+        logger.info("[感知阶段] 进门 MCP 工具加载: %d 个", len(comein_tools))
+        tools.extend(comein_tools)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("[感知阶段] 进门 MCP 工具加载失败: %s", e)
 
     try:
-        # 准备提示
+        from eastmoney_mcp import get_langchain_tools as get_em_tools
+        em_tools = get_em_tools()
+        logger.info("[感知阶段] 东方财富 MCP 工具加载: %d 个", len(em_tools))
+        tools.extend(em_tools)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("[感知阶段] 东方财富 MCP 工具加载失败: %s", e)
+
+    _perception_tools = tools
+    return tools
+
+
+PERCEPTION_COLLECTOR_PROMPT = """你是投研数据采集员，负责调用已挂载的行情/资讯工具（进门 MCP、东方财富 MCP）收集真实市场数据。
+
+工作原则：
+- 优先调用工具获取实时数据，严禁凭记忆编造行情、价格、新闻。
+- 同一工具同一参数只调用一次，避免重复调用。
+- 某个工具调用失败或无数据时，换用其它工具；全部失败则如实说明。
+- 收集完成后，把所有工具结果整理为结构化摘要（市场概况/关键指标/重要新闻/行业趋势），并注明数据来源。"""
+
+
+def _get_perception_collector():
+    """构建（并缓存）感知阶段的 MCP ReAct 数据采集智能体；无工具时返回 None。"""
+    global _perception_collector
+    if _perception_collector is None:
+        tools = _load_perception_tools()
+        if not tools:
+            return None
+        _perception_collector = create_agent(
+            model=get_llm(),
+            tools=tools,
+            system_prompt=PERCEPTION_COLLECTOR_PROMPT,
+            checkpointer=InMemorySaver(),
+        )
+    return _perception_collector
+
+
+def _collect_market_data_via_mcp(
+    research_topic: str, industry_focus: str, time_horizon: str
+) -> Tuple[str, int]:
+    """通过进门/东方财富 MCP 工具的 ReAct 智能体采集实时市场数据。
+
+    无可用工具或执行失败时返回 ("", 0)，感知阶段自动回退为 LLM 基于知识作答。
+    :return: (市场数据摘要, 实际调用的MCP工具次数)
+    """
+    collector = _get_perception_collector()
+    if collector is None:
+        logger.info("[感知阶段] 无可用 MCP 工具，回退为 LLM 基于知识作答")
+        return "", 0
+
+    query = (
+        f"研究主题：{research_topic}\n"
+        f"行业焦点：{industry_focus}\n"
+        f"时间范围：{time_horizon}\n\n"
+        "请调用可用的行情/资讯工具，围绕上述主题收集：\n"
+        "1. 市场概况与最新动态（大盘指数、板块表现）\n"
+        "2. 关键经济与市场指标（指数点位、涨跌幅、成交量等）\n"
+        "3. 近期重要新闻/公告/资讯（至少3条）\n"
+        "4. 行业细分领域趋势（至少3个细分领域）\n\n"
+        "最后将所有工具返回的数据整理为结构化文字摘要。"
+    )
+
+    try:
+        result = collector.invoke(
+            {"messages": [HumanMessage(content=query)]},
+            config={
+                "configurable": {"thread_id": f"perception-{uuid.uuid4().hex}"},
+                "recursion_limit": 15,
+            },
+        )
+        messages = result.get("messages", [])
+
+        # 统计并记录本轮 MCP 工具调用（可观测性 + 前端进度统计）
+        tool_call_count = 0
+        for msg in messages:
+            if isinstance(msg, AIMessage) and msg.tool_calls:
+                tool_call_count += len(msg.tool_calls)
+                for tc in msg.tool_calls:
+                    logger.info(
+                        "[感知阶段] MCP 工具调用 | %s | args=%s",
+                        tc.get("name", ""),
+                        tc.get("args", {}),
+                    )
+        logger.info("[感知阶段] 共调用 %d 次 MCP 工具", tool_call_count)
+
+        # 提取最终 AI 回答（跳过含 tool_calls 的中间消息）
+        for msg in reversed(messages):
+            if isinstance(msg, AIMessage) and not msg.tool_calls:
+                content = msg.content
+                return (content if isinstance(content, str) else str(content)), tool_call_count
+        return "", tool_call_count
+    except GraphRecursionError:
+        logger.warning("[感知阶段] MCP 数据采集达到递归上限，回退为 LLM 知识作答")
+        return "", 0
+    except Exception as e:  # noqa: BLE001
+        logger.warning("[感知阶段] MCP 数据采集失败: %s，回退为 LLM 知识作答", e)
+        return "", 0
+
+
+# 第一阶段：感知 - 通过进门/东方财富 MCP 收集市场数据和信息
+def perception(state: ResearchAgentState) -> ResearchAgentState:
+    """感知阶段：通过进门/东方财富 MCP 工具收集市场数据，并结构化整理"""
+
+    logger.info("1. 感知阶段：收集市场数据和信息...")
+    start_time = time.perf_counter()
+
+    try:
+        # 第一步：通过进门/东方财富 MCP ReAct 智能体采集实时市场数据
+        market_data, mcp_tool_calls = _collect_market_data_via_mcp(
+            state["research_topic"], state["industry_focus"], state["time_horizon"]
+        )
+
+        # 第二步：将采集数据结构化为感知输出
         prompt = ChatPromptTemplate.from_template(PERCEPTION_PROMPT)
 
         # 构建输入
         input_data = {
             "research_topic": state["research_topic"],
             "industry_focus": state["industry_focus"],
-            "time_horizon": state["time_horizon"]
+            "time_horizon": state["time_horizon"],
+            "market_data": market_data or "（无 MCP 实时数据，请基于专业知识和经验作答）"
         }
 
         # 调用LLM，增加重试机制（使用通用重试函数）
@@ -262,14 +408,15 @@ def perception(state: ResearchAgentState) -> ResearchAgentState:
         result = _invoke_llm_with_retry(chain, input_data, "感知阶段")
 
         # 更新状态
-        logger.info("感知阶段完成")
+        logger.info("感知阶段完成（耗时 %.2f 秒，MCP工具调用 %d 次）", time.perf_counter() - start_time, mcp_tool_calls)
         return {
             **state,
             "perception_data": result,
+            "mcp_tool_calls_count": mcp_tool_calls,
             "current_phase": "modeling"
         }
     except Exception as e:
-        logger.error("感知阶段处理失败: %s", str(e))
+        logger.error("感知阶段处理失败（耗时 %.2f 秒）: %s", time.perf_counter() - start_time, str(e))
         return {
             **state,
             "error": f"感知阶段处理失败，请稍后重试",
@@ -281,6 +428,7 @@ def modeling(state: ResearchAgentState) -> ResearchAgentState:
     """建模阶段：构建内部世界模型，理解市场状态"""
 
     logger.info("2. 建模阶段：构建内部世界模型...")
+    start_time = time.perf_counter()
 
     try:
         # 确保感知数据已存在
@@ -308,14 +456,14 @@ def modeling(state: ResearchAgentState) -> ResearchAgentState:
         result = _invoke_llm_with_retry(chain, input_data, "建模阶段")
 
         # 更新状态
-        logger.info("建模阶段完成")
+        logger.info("建模阶段完成（耗时 %.2f 秒）", time.perf_counter() - start_time)
         return {
             **state,
             "world_model": result,
             "current_phase": "reasoning"
         }
     except Exception as e:
-        logger.error("建模阶段处理失败: %s", str(e))
+        logger.error("建模阶段处理失败（耗时 %.2f 秒）: %s", time.perf_counter() - start_time, str(e))
         return {
             **state,
             "error": f"建模阶段处理失败，请稍后重试",
@@ -327,6 +475,7 @@ def reasoning(state: ResearchAgentState) -> ResearchAgentState:
     """推理阶段：生成多个候选分析方案并模拟结果"""
 
     logger.info("3. 推理阶段：生成候选分析方案...")
+    start_time = time.perf_counter()
 
     try:
         # 确保世界模型已存在
@@ -354,14 +503,14 @@ def reasoning(state: ResearchAgentState) -> ResearchAgentState:
         result = _invoke_llm_with_retry(chain, input_data, "推理阶段")
 
         # 更新状态
-        logger.info("推理阶段完成")
+        logger.info("推理阶段完成（耗时 %.2f 秒）", time.perf_counter() - start_time)
         return {
             **state,
             "reasoning_plans": result,
             "current_phase": "decision"
         }
     except Exception as e:
-        logger.error("推理阶段处理失败: %s", str(e))
+        logger.error("推理阶段处理失败（耗时 %.2f 秒）: %s", time.perf_counter() - start_time, str(e))
         return {
             **state,
             "error": f"推理阶段处理失败，请稍后重试",
@@ -373,6 +522,7 @@ def decision(state: ResearchAgentState) -> ResearchAgentState:
     """决策阶段：评估候选方案并选择最优投资观点"""
 
     logger.info("4. 决策阶段：选择最优投资观点...")
+    start_time = time.perf_counter()
 
     try:
         # 确保候选方案已存在
@@ -401,14 +551,14 @@ def decision(state: ResearchAgentState) -> ResearchAgentState:
         result = _invoke_llm_with_retry(chain, input_data, "决策阶段")
 
         # 更新状态
-        logger.info("决策阶段完成")
+        logger.info("决策阶段完成（耗时 %.2f 秒）", time.perf_counter() - start_time)
         return {
             **state,
             "selected_plan": result,
             "current_phase": "report"
         }
     except Exception as e:
-        logger.error("决策阶段处理失败: %s", str(e))
+        logger.error("决策阶段处理失败（耗时 %.2f 秒）: %s", time.perf_counter() - start_time, str(e))
         return {
             **state,
             "error": f"决策阶段处理失败，请稍后重试",
@@ -420,6 +570,7 @@ def report_generation(state: ResearchAgentState) -> ResearchAgentState:
     """报告阶段：生成完整的投资研究报告"""
 
     logger.info("5. 报告阶段：生成完整研究报告...")
+    start_time = time.perf_counter()
 
     try:
         # 确保选定方案已存在
@@ -450,14 +601,14 @@ def report_generation(state: ResearchAgentState) -> ResearchAgentState:
         result = _invoke_llm_with_retry(chain, input_data, "报告生成阶段")
 
         # 更新状态
-        logger.info("报告生成阶段完成")
+        logger.info("报告生成阶段完成（耗时 %.2f 秒）", time.perf_counter() - start_time)
         return {
             **state,
             "final_report": result,
             "current_phase": "completed"
         }
     except Exception as e:
-        logger.error("报告生成阶段处理失败: %s", str(e))
+        logger.error("报告生成阶段处理失败（耗时 %.2f 秒）: %s", time.perf_counter() - start_time, str(e))
         return {
             **state,
             "error": "报告生成阶段处理失败，请稍后重试",
@@ -509,6 +660,7 @@ def run_research_agent(topic: str, industry: str, horizon: str) -> Dict[str, Any
         "industry_focus": industry,
         "time_horizon": horizon,
         "perception_data": None,
+        "mcp_tool_calls_count": 0,
         "world_model": None,
         "reasoning_plans": None,
         "selected_plan": None,
@@ -561,6 +713,7 @@ def run_research_agent_stream(topic: str, industry: str, horizon: str):
         "industry_focus": industry,
         "time_horizon": horizon,
         "perception_data": None,
+        "mcp_tool_calls_count": 0,
         "world_model": None,
         "reasoning_plans": None,
         "selected_plan": None,
@@ -590,8 +743,11 @@ def run_research_agent_stream(topic: str, industry: str, horizon: str):
             # 推送阶段完成和概要数据
             summary = ""
             if stage_key == "perception" and state.get("perception_data"):
-                info_count = len(str(state['perception_data']).split('\n'))
-                summary = f"完成数据收集，识别了{info_count}条市场信息"
+                mcp_count = state.get("mcp_tool_calls_count") or 0
+                if mcp_count > 0:
+                    summary = f"完成数据收集，识别了{mcp_count}条市场信息"
+                else:
+                    summary = "完成数据收集"
             elif stage_key == "modeling" and state.get("world_model"):
                 summary = "完成行业模型构建"
             elif stage_key == "reasoning" and state.get("reasoning_plans"):
