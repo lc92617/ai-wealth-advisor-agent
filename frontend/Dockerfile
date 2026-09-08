@@ -13,6 +13,12 @@ RUN npm run build
 
 FROM nginx:alpine
 
+# 设置容器时区，避免 nginx 日志等时间与本地差 8 小时
+ENV TZ=Asia/Shanghai
+RUN apk add --no-cache tzdata \
+    && cp /usr/share/zoneinfo/${TZ} /etc/localtime \
+    && echo "${TZ}" > /etc/timezone
+
 COPY --from=build /app/dist /usr/share/nginx/html
 COPY nginx/default.conf /etc/nginx/conf.d/default.conf
 

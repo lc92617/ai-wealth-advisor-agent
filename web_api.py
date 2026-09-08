@@ -19,6 +19,7 @@ import time
 import threading
 from typing import Optional, List, Tuple
 from datetime import datetime
+from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException, Request, Security, Depends
 from fastapi.middleware.cors import CORSMiddleware
@@ -37,10 +38,11 @@ sys.path.insert(0, os.path.join(BASE_DIR, "04-财富知识库（知识库）"))
 # 导入共享数据库模块（替换原有JSON DataStore）
 import db
 
-# 顶部导入各助手模块，确保模块加载时即完成初始化（启动时加载，非懒加载）
+# 顶部导入各助手模块（注意：import 仅加载模块代码，不完成任何初始化——
+# 所有助手均为懒加载，由下方 lifespan 启动钩子在服务启动时统一预热）
 from fund_qa_langgraph_v3 import FundQAAssistant as FundQAAssistantV3
 from deliberative_research_langgraph import create_research_agent_workflow, run_research_agent_stream
-from hybrid_wealth_advisor_langgraph import run_wealth_advisor
+from hybrid_wealth_advisor_langgraph import run_wealth_advisor, get_wealth_advisor_workflow
 from wealth_kb_langgraph import WealthKBAssistant as WealthKBAssistantV1
 
 # ========== 统一配置管理 ==========
@@ -185,6 +187,31 @@ rate_limiter = RateLimiter(
 
 # ========== FastAPI应用 ==========
 
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """
+    应用启动时预加载所有助手（真正的"启动时加载"，非懒加载）。
+
+    顶部 import 只保证模块代码被加载，并不等于完成初始化：
+    - fund_qa_langgraph_v3：首次实例化时才构建工具 + Agent（import 零副作用）；
+    - deliberative_research_langgraph / wealth_kb_langgraph：工作流/Agent
+      在函数调用或实例化时才构建，需在此显式触发，否则仍是首个请求懒加载；
+    - hybrid_wealth_advisor_langgraph：工作流已改为模块内缓存复用，此处预热。
+
+    注：get_* 工厂函数定义在本文件后方，lifespan 体在应用启动时才执行，届时均已定义。
+    """
+    logger.info("========== 启动预加载：初始化各助手（非懒加载） ==========")
+    t0 = time.time()
+    get_fund_qa_assistant()
+    get_research_workflow()
+    get_wealth_kb_assistant()
+    get_wealth_advisor_workflow(use_memory=True)
+    get_wealth_advisor_workflow(use_memory=False)
+    logger.info("========== 助手预加载完成，耗时 %.2fs ==========", time.time() - t0)
+    yield
+
+
 app = FastAPI(
     title=settings.app_name,
     description="基于LangChain+LangGraph的智能投顾AI助手系统API，包含私募基金问答、投研分析、财富顾问三大功能",
@@ -192,6 +219,7 @@ app = FastAPI(
     docs_url="/docs",
     redoc_url="/redoc",
     redirect_slashes=False,
+    lifespan=lifespan,
 )
 
 # CORS配置（通过环境变量控制）
@@ -545,10 +573,10 @@ async def health_check():
     )
 
 
-@app.post("/api/v1/fund-qa", response_model=FundQAResponse, tags=["私募基金问答"])
+@app.post("/api/v1/fund-qa", response_model=FundQAResponse, tags=["投顾助手"])
 async def fund_qa(request: FundQARequest, api_key: str = Depends(verify_api_key)):
     """
-    私募基金运作指引问答接口
+    投顾助手接口
     支持22条私募基金核心规则的智能匹配问答
     支持多轮对话：传入 thread_id 可保持上下文记忆
     """

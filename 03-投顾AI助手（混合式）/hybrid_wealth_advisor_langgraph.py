@@ -725,6 +725,28 @@ def create_wealth_advisor_workflow(use_memory: bool = False) -> StateGraph:
             return workflow.compile()
     return workflow.compile()
 
+
+# ========== 工作流缓存（编译一次、跨请求复用） ==========
+# 关键：必须缓存编译后的工作流实例。若每次请求都重新调用
+# create_wealth_advisor_workflow()，会每次生成全新的 MemorySaver，
+# 导致同一 thread_id 的多轮对话记忆永远无法跨请求持久。
+_workflow_cache: dict = {}
+
+
+def get_wealth_advisor_workflow(use_memory: bool = False):
+    """
+    获取编译后的财富顾问工作流（带缓存，进程内复用）。
+
+    :param use_memory: 是否启用对话记忆（MemorySaver checkpoint）
+    :return: 编译后的工作流。缓存保证 MemorySaver 跨请求共享，
+             同一 thread_id 的多轮记忆才能生效。
+    """
+    key = bool(use_memory)
+    if key not in _workflow_cache:
+        _workflow_cache[key] = create_wealth_advisor_workflow(use_memory=key)
+    return _workflow_cache[key]
+
+
 # 示例客户画像数据
 SAMPLE_CUSTOMER_PROFILES = {
     "customer1": {
@@ -767,9 +789,9 @@ def run_wealth_advisor(user_query: str, customer_id: str = "customer1",
     :param thread_id: 对话线程ID，传入此参数启用多轮对话记忆
     :return: 智能体运行结果
     """
-    # 是否启用记忆
+    # 是否启用记忆（使用缓存的工作流，保证 MemorySaver 跨请求共享）
     use_memory = thread_id is not None
-    agent = create_wealth_advisor_workflow(use_memory=use_memory)
+    agent = get_wealth_advisor_workflow(use_memory=use_memory)
 
     # 获取客户画像
     customer_profile = SAMPLE_CUSTOMER_PROFILES.get(customer_id, SAMPLE_CUSTOMER_PROFILES["customer1"])

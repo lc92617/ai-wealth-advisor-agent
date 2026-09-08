@@ -1,5 +1,9 @@
 FROM python:3.11-slim
 
+# 设置容器时区为北京时间（避免与宿主机/用户差 8 小时）
+ENV TZ=Asia/Shanghai \
+    DEBIAN_FRONTEND=noninteractive
+
 LABEL maintainer="智能投顾AI助手系统"
 LABEL description="基于LangChain+LangGraph的智能投顾AI助手系统"
 
@@ -10,9 +14,12 @@ RUN sed -i 's|deb.debian.org|mirrors.aliyun.com|g' /etc/apt/sources.list.d/debia
     sed -i 's|deb.debian.org|mirrors.aliyun.com|g' /etc/apt/sources.list 2>/dev/null; \
     true
 
-# 安装系统依赖
+# 安装系统依赖（tzdata 提供时区数据库，否则 ENV TZ 不生效）
 RUN apt-get update && apt-get install -y --no-install-recommends \
     gcc \
+    tzdata \
+    && ln -snf /usr/share/zoneinfo/${TZ} /etc/localtime \
+    && echo "${TZ}" > /etc/timezone \
     && rm -rf /var/lib/apt/lists/*
 
 # 复制依赖文件并安装（使用清华镜像加速）

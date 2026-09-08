@@ -114,7 +114,7 @@ class FundQAAssistant:
         - v3：基于 LangGraph ReAct，LLM 自主决定调用哪些工具；支持多轮对话记忆
               （按 thread_id 隔离，InMemorySaver）。
 
-    初始化时即构建所有工具和 ReAct Agent（非惰性加载）。
+    首次实例化时即构建所有工具和 ReAct Agent（幂等；import 本模块零副作用）。
 
     多轮对话：
         调用方传入的 thread_id 会透传给 LangGraph checkpointer，
@@ -124,7 +124,7 @@ class FundQAAssistant:
 
     DEFAULT_THREAD_ID = "web-api-default"
 
-    # 类级共享状态：模块加载时由 _init() 一次性构建，所有实例复用
+    # 类级共享状态：首次实例化时由 _init() 一次性构建，所有实例复用
     _tools: List = []
     _agent = None
     _tool_source_map: Dict[str, str] = {}
@@ -132,9 +132,9 @@ class FundQAAssistant:
     @classmethod
     def _init(cls):
         """
-        启动时初始化（仅执行一次）：构建工具列表 + ReAct Agent。
+        初始化（仅执行一次，幂等）：构建工具列表 + ReAct Agent。
 
-        由模块底部 `FundQAAssistant._init()` 调用，
+        由 `__init__` 首次实例化时触发（或 web_api lifespan 预热间接触发），
         之后所有 `FundQAAssistant(thread_id=...)` 实例直接复用类级状态，不再重建。
         """
         if cls._agent is not None:
@@ -153,7 +153,12 @@ class FundQAAssistant:
     def __init__(self, thread_id: Optional[str] = None):
         """
         :param thread_id: 会话线程 ID；为 None 时使用默认值（无跨调用多轮记忆）。
+
+        首次实例化时触发类级初始化（幂等）：构建工具 + ReAct Agent。
+        import 本模块不再有副作用，初始化时机由调用方决定
+        （web_api 的 lifespan 启动钩子预热 / CLI 首次使用）。
         """
+        self._init()  # 幂等：已初始化时直接返回
         self.thread_id = thread_id or self.DEFAULT_THREAD_ID
 
     # ------------------------------------------------------------------
@@ -369,35 +374,6 @@ class FundQAAssistant:
         except GraphRecursionError:
             # 触发兜底：循环被截断时，用已收集的上下文给一个保守回答
             logger.warning("[v3] Agent 达到递归上限，触发兜底回答")
-            # 修复 checkpointer 中的残缺状态：递归被截断时，checkpointer
-            # 可能保存了"AIMessage 含 tool_calls 但无对应 ToolMessage"的中间
-            # 状态。若不修复，下一轮对话回放该状态会触发
-            # "tool call result does not follow tool call (2013)" 错误。
-            try:
-                snapshot = agent.get_state(config)
-                msgs = list(snapshot.values.get("messages", []))
-                # 找出所有已有 ToolMessage 的 tool_call_id
-                answered_ids = {
-                    m.tool_call_id for m in msgs if isinstance(m, ToolMessage)
-                }
-                # 为每个未应答的 tool_call 补一个占位 ToolMessage
-                patched = False
-                for m in msgs:
-                    if isinstance(m, AIMessage) and m.tool_calls:
-                        for tc in m.tool_calls:
-                            tc_id = tc.get("id") or ""
-                            if tc_id and tc_id not in answered_ids:
-                                msgs.append(
-                                    ToolMessage(
-                                        content="[递归上限截断，工具结果未返回]",
-                                        tool_call_id=tc_id,
-                                    )
-                                )
-                                patched = True
-                if patched:
-                    agent.update_state(config, {"messages": msgs})
-            except Exception as patch_err:
-                logger.warning("[v3] 修复 checkpointer 状态失败: %s", patch_err)
             state = {
                 "messages": [
                     HumanMessage(content=query),
@@ -508,30 +484,33 @@ class FundQAAssistant:
 
 
 # ---------------------------------------------------------------------------
-# 4. 模块级单例 + 向后兼容包装（供 CLI 入口使用）
+# 4. 模块级懒加载单例 + 向后兼容包装（供 CLI 入口使用）
+#    import 零副作用：初始化推迟到首次使用（Web 场景由 lifespan 预热）
 # ---------------------------------------------------------------------------
 _assistant: Optional[FundQAAssistant] = None
 
 
+def _get_assistant() -> FundQAAssistant:
+    """首次调用时完成初始化（幂等），import 本身不再有副作用。"""
+    global _assistant
+    if _assistant is None:
+        _assistant = FundQAAssistant()
+    return _assistant
+
+
 def run_agent(query: str, thread_id: str = "default", verbose: bool = False) -> dict:
     """模块级接口：委托给单例。"""
-    return _assistant.run(query, thread_id=thread_id, verbose=verbose)
+    return _get_assistant().run(query, thread_id=thread_id, verbose=verbose)
 
 
 def get_history(thread_id: str) -> list:
     """模块级接口：委托给单例。"""
-    return _assistant.get_history(thread_id)
+    return _get_assistant().get_history(thread_id)
 
 
 def clear_thread(thread_id: str) -> None:
     """模块级接口：委托给单例。"""
-    _assistant.clear_thread(thread_id)
-
-
-# 启动时立即初始化：构建工具 + Agent（仅一次），所有实例复用类级状态
-FundQAAssistant._init()
-# 创建模块级单例供 CLI 入口使用（__init__ 仅设置 thread_id，不再重建）
-_assistant = FundQAAssistant()
+    _get_assistant().clear_thread(thread_id)
 
 
 # ---------------------------------------------------------------------------
