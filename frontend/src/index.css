@@ -285,3 +285,24 @@ body {
   user-select: text;
   -webkit-user-select: text;
 }
+
+/* ========== 打字机光标 ========== */
+
+@keyframes typewriter-blink {
+  0%, 100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0;
+  }
+}
+.typewriter-caret {
+  display: inline-block;
+  width: 2px;
+  height: 1.05em;
+  margin-left: 2px;
+  vertical-align: -0.18em;
+  border-radius: 1px;
+  background-color: currentColor;
+  animation: typewriter-blink 0.9s step-end infinite;
+}

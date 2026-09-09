@@ -34,6 +34,7 @@ COPY *.py ./
 COPY eastmoney_mcp ./eastmoney_mcp
 COPY comein_mcp ./comein_mcp
 COPY knowledge_base_client ./knowledge_base_client
+COPY mcp_base ./mcp_base
 
 # 复制三个子系统
 COPY "01-私募基金运作指引问答助手（反应式）" "./01-私募基金运作指引问答助手（反应式）"

@@ -17,6 +17,7 @@ import asyncio
 import logging
 import time
 import threading
+import uuid
 from typing import Optional, List, Tuple
 from datetime import datetime
 from contextlib import asynccontextmanager
@@ -50,7 +51,7 @@ from wealth_kb_langgraph import WealthKBAssistant as WealthKBAssistantV1
 from settings import Settings, settings
 
 
-# ========== 数据存储（SQLite数据库，已替换原有JSON DataStore） ==========
+# ========== 数据存储（OceanBase，MySQL 兼容协议，替代原 SQLite/JSON DataStore） ==========
 # 所有数据持久化通过 db.py 模块实现，在模块导入时自动初始化数据库表
 # 包括：customer_profiles、conversations、research_reports 三张表
 
@@ -348,8 +349,10 @@ def get_fund_qa_assistant(thread_id: Optional[str] = None):
         - v3（默认）：基于 LangGraph ReAct，LLM 自主决定调用哪些工具；支持多轮记忆
         - v2     ：反应式流程（关键词路由 → 知识库 → MCP → LLM 兜底）
 
-    :param thread_id: 会话线程ID。v3 版本会透传给底层 ReAct Agent 用于多轮记忆；
-                     v2 版本忽略该参数（v2 本身不支持 LangGraph checkpointer）。
+    :param thread_id: 会话线程ID。注意：本函数是懒加载单例，仅首次创建时
+                     会使用该参数；后续所有请求返回同一个实例。因此 v3 的
+                     多轮记忆必须在调用 process_query/run 时显式传入
+                     thread_id 才能真正按会话隔离（见 fund_qa 端点）。
 
     两种版本对外暴露统一接口 process_query(query) -> str，上层调用方无需感知。
 
@@ -376,6 +379,27 @@ def get_fund_qa_assistant(thread_id: Optional[str] = None):
         )
 
     return _fund_qa_assistant
+
+
+def _gen_thread_id(prefix: str = "fund-qa") -> str:
+    """
+    生成一个唯一的会话线程 ID。
+
+    当请求未携带 thread_id 时也必须分配唯一 ID：
+    LangGraph 的 InMemorySaver 会把 thread_id=None 的所有请求写入默认线程
+    （"web-api-default"），导致不同会话之间互相"串记忆"。
+    """
+    return f"{prefix}-{datetime.now().strftime('%Y%m%d%H%M%S')}-{uuid.uuid4().hex[:8]}"
+
+
+def _is_fund_qa_v3(assistant) -> bool:
+    """
+    判断基金问答助手是否为 v3（LangGraph ReAct 版）。
+
+    v3 实例自带 run()，多轮记忆由 LangGraph 按 thread_id 隔离，
+    业务层无需手动拼接历史；v2 实例只暴露 process_query()，无内部记忆。
+    """
+    return hasattr(assistant, "run")
 
 
 def get_research_workflow():
@@ -581,17 +605,21 @@ async def fund_qa(request: FundQARequest, api_key: str = Depends(verify_api_key)
     支持多轮对话：传入 thread_id 可保持上下文记忆
     """
     try:
-        # 多轮对话上下文：获取同一线程的历史对话
-        context_messages = []
-        if request.thread_id:
-            try:
-                history = db.get_conversation_history(request.thread_id)
-                # 取最近4条消息作为上下文
-                context_messages = [(m["role"], m["content"]) for m in history[-4:]]
-            except Exception as e:
-                logger.debug("获取对话上下文失败: %s", str(e))
-
         assistant = get_fund_qa_assistant(thread_id=request.thread_id)
+        # 会话线程：请求未携带 thread_id 时也分配唯一 ID，
+        # 避免所有匿名请求共用 LangGraph 默认线程导致跨会话串记忆
+        thread_id = request.thread_id or _gen_thread_id("fund-qa")
+
+        # 多轮对话上下文：获取同一线程的历史对话。
+        # LangGraph InMemorySaver 在进程重启后会清空，这里以 DB 最近几条历史
+        # 作为同线程续聊的兜底上下文（仅作用于本线程，不会跨会话泄漏）。
+        context_messages = []
+        try:
+            history = db.get_conversation_history(thread_id)
+            # 取最近4条消息作为上下文
+            context_messages = [(m["role"], m["content"]) for m in history[-4:]]
+        except Exception as e:
+            logger.debug("获取对话上下文失败: %s", str(e))
         # 构建带上下文的查询
         if context_messages:
             context_str = "\n".join([f"[{r}]: {c[:200]}" for r, c in context_messages])
@@ -599,17 +627,25 @@ async def fund_qa(request: FundQARequest, api_key: str = Depends(verify_api_key)
         else:
             full_query = request.query
 
-        answer = await asyncio.wait_for(
-            asyncio.to_thread(assistant.process_query, full_query),
-            timeout=settings.request_timeout
-        )
+        # 关键：v3 的多轮记忆必须显式透传 thread_id，否则单例助手会退回到
+        # 共享的默认线程，导致"开始新对话"（新 thread_id）后仍残留旧记忆。
+        if _is_fund_qa_v3(assistant):
+            answer = await asyncio.wait_for(
+                asyncio.to_thread(assistant.process_query, full_query, thread_id),
+                timeout=settings.request_timeout
+            )
+        else:
+            # v2：反应式流程无内部记忆，process_query 不接受 thread_id
+            answer = await asyncio.wait_for(
+                asyncio.to_thread(assistant.process_query, full_query),
+                timeout=settings.request_timeout
+            )
         # 提取分类前缀
         category = ""
         if answer.startswith("【") and "】" in answer:
             end_idx = answer.index("】")
             category = answer[1:end_idx]
-        # 持久化对话记录（复用传入的 thread_id 或生成新ID）
-        thread_id = request.thread_id or f"fund-qa-{datetime.now().strftime('%Y%m%d%H%M%S')}"
+        # 持久化对话记录（与 LangGraph 使用同一 thread_id）
         db.save_conversation(
             thread_id=thread_id,
             role="user", content=request.query, tab_type="fund-qa"
@@ -767,16 +803,19 @@ async def wealth_kb(request: WealthKBRequest, api_key: str = Depends(verify_api_
     基于智眸知识库的智能问答，支持多轮对话：传入 thread_id 可保持上下文记忆
     """
     try:
-        # 多轮对话上下文：获取同一线程的历史对话
-        context_messages = []
-        if request.thread_id:
-            try:
-                history = db.get_conversation_history(request.thread_id)
-                context_messages = [(m["role"], m["content"]) for m in history[-4:]]
-            except Exception as e:
-                logger.debug("获取财富知识库上下文失败: %s", str(e))
+        # 会话线程：未携带 thread_id 时分配唯一 ID，避免所有匿名请求共用
+        # LangGraph 默认线程（"web-api-kb-default"）导致跨会话串记忆
+        thread_id = request.thread_id or _gen_thread_id("wealth-kb")
 
-        assistant = get_wealth_kb_assistant(thread_id=request.thread_id)
+        # 多轮对话上下文：获取同一线程的历史对话（DB 兜底，仅作用于本线程）
+        context_messages = []
+        try:
+            history = db.get_conversation_history(thread_id)
+            context_messages = [(m["role"], m["content"]) for m in history[-4:]]
+        except Exception as e:
+            logger.debug("获取财富知识库上下文失败: %s", str(e))
+
+        assistant = get_wealth_kb_assistant(thread_id=thread_id)
         # 构建带上下文的查询
         if context_messages:
             context_str = "\n".join([f"[{r}]: {c[:200]}" for r, c in context_messages])
@@ -785,12 +824,11 @@ async def wealth_kb(request: WealthKBRequest, api_key: str = Depends(verify_api_
             full_query = request.query
 
         result = await asyncio.wait_for(
-            asyncio.to_thread(assistant.run, full_query, request.thread_id),
+            asyncio.to_thread(assistant.run, full_query, thread_id),
             timeout=settings.request_timeout
         )
         answer = result.get("answer") or "未生成回答"
-        # 持久化对话记录（复用传入的 thread_id 或生成新ID）
-        thread_id = request.thread_id or f"wealth-kb-{datetime.now().strftime('%Y%m%d%H%M%S')}"
+        # 持久化对话记录（与 LangGraph 使用同一 thread_id）
         db.save_conversation(thread_id=thread_id, role="user", content=request.query, tab_type="wealth-kb")
         db.save_conversation(thread_id=thread_id, role="assistant", content=answer, tab_type="wealth-kb")
         return WealthKBResponse(query=request.query, answer=answer)
@@ -803,6 +841,70 @@ async def wealth_kb(request: WealthKBRequest, api_key: str = Depends(verify_api_
     except Exception as e:
         logger.error("财富知识库问答异常: %s", str(e))
         raise HTTPException(status_code=500, detail=f"处理查询时出错: {str(e)}")
+
+
+@app.get("/api/v1/wealth-kb/stream", tags=["财富知识库问答（流式）"])
+async def wealth_kb_stream(
+    query: str,
+    thread_id: Optional[str] = None,
+    api_key: str = Depends(verify_api_key)
+):
+    """
+    财富知识库问答流式接口（SSE）
+    基于智眸知识库的智能问答，支持多轮对话：传入 thread_id 可保持上下文记忆
+    """
+    from fastapi.responses import StreamingResponse
+
+    async def generate():
+        try:
+            # 会话线程：未携带 thread_id 时分配唯一 ID，避免所有匿名请求共用
+            # LangGraph 默认线程导致跨会话串记忆
+            cur_thread_id = thread_id or _gen_thread_id("wealth-kb")
+
+            # 多轮对话上下文：获取同一线程的历史对话（DB 兜底，仅作用于本线程）
+            context_messages = []
+            try:
+                history = db.get_conversation_history(cur_thread_id)
+                context_messages = [(m["role"], m["content"]) for m in history[-4:]]
+            except Exception as e:
+                logger.debug("获取财富知识库流式上下文失败: %s", str(e))
+
+            assistant = get_wealth_kb_assistant(thread_id=cur_thread_id)
+            # 构建带上下文的查询
+            if context_messages:
+                context_str = "\n".join([f"[{r}]: {c[:200]}" for r, c in context_messages])
+                full_query = f"对话历史：\n{context_str}\n\n当前问题：{query}"
+            else:
+                full_query = query
+
+            result = await asyncio.wait_for(
+                asyncio.to_thread(assistant.run, full_query, cur_thread_id),
+                timeout=settings.request_timeout
+            )
+            answer = result.get("answer") or "未生成回答"
+
+            # 模拟流式输出：按段落逐步发送
+            paragraphs = answer.split('\n\n')
+            for i, para in enumerate(paragraphs):
+                chunk = para if i == 0 else '\n\n' + para
+                yield f"data: {json.dumps({'chunk': chunk}, ensure_ascii=False)}\n\n"
+                await asyncio.sleep(0.05)
+            yield f"data: {json.dumps({'done': True}, ensure_ascii=False)}\n\n"
+
+            # 持久化对话记录（与 LangGraph 使用同一 thread_id）
+            try:
+                db.save_conversation(thread_id=cur_thread_id, role="user", content=query, tab_type="wealth-kb")
+                db.save_conversation(thread_id=cur_thread_id, role="assistant", content=answer, tab_type="wealth-kb")
+            except Exception as ps_err:
+                logger.debug("保存财富知识库流式对话记录失败: %s", str(ps_err))
+        except asyncio.TimeoutError:
+            logger.error("财富知识库流式问答超时: query=%s", query[:50])
+            yield f"data: {json.dumps({'error': '财富知识库问答处理超时，请稍后重试'}, ensure_ascii=False)}\n\n"
+        except Exception as e:
+            logger.error("流式财富知识库问答异常: %s", str(e))
+            yield f"data: {json.dumps({'error': str(e)}, ensure_ascii=False)}\n\n"
+
+    return StreamingResponse(generate(), media_type="text/event-stream")
 
 
 # ========== 客户管理 & 对话管理端点 ==========
@@ -943,7 +1045,32 @@ async def fund_qa_stream(
     async def generate():
         try:
             assistant = get_fund_qa_assistant(thread_id=thread_id)
-            answer = await asyncio.to_thread(assistant.process_query, query)
+            # 会话线程：未携带 thread_id 时分配唯一 ID，
+            # 避免共用 LangGraph 默认线程导致跨会话串记忆
+            cur_thread_id = thread_id or _gen_thread_id("fund-qa")
+
+            # 多轮对话上下文：获取同一线程的历史对话（DB 兜底，仅作用于本线程）
+            context_messages = []
+            try:
+                history = db.get_conversation_history(cur_thread_id)
+                context_messages = [(m["role"], m["content"]) for m in history[-4:]]
+            except Exception as e:
+                logger.debug("获取流式基金问答上下文失败: %s", str(e))
+            # 构建带上下文的查询
+            if context_messages:
+                context_str = "\n".join([f"[{r}]: {c[:200]}" for r, c in context_messages])
+                full_query = f"对话历史：\n{context_str}\n\n当前问题：{query}"
+            else:
+                full_query = query
+
+            # 关键：v3 必须显式透传 thread_id 隔离 LangGraph 多轮记忆，
+            # 否则单例助手退回到共享默认线程，"新对话"后仍会残留旧记忆
+            if _is_fund_qa_v3(assistant):
+                answer = await asyncio.to_thread(assistant.process_query, full_query, cur_thread_id)
+            else:
+                # v2：反应式流程无内部记忆，process_query 不接受 thread_id
+                answer = await asyncio.to_thread(assistant.process_query, full_query)
+
             # 模拟流式输出：按段落逐步发送
             paragraphs = answer.split('\n\n')
             for i, para in enumerate(paragraphs):
@@ -951,6 +1078,13 @@ async def fund_qa_stream(
                 yield f"data: {json.dumps({'chunk': chunk}, ensure_ascii=False)}\n\n"
                 await asyncio.sleep(0.05)
             yield f"data: {json.dumps({'done': True}, ensure_ascii=False)}\n\n"
+
+            # 持久化对话记录（与 LangGraph 使用同一 thread_id）
+            try:
+                db.save_conversation(thread_id=cur_thread_id, role="user", content=query, tab_type="fund-qa")
+                db.save_conversation(thread_id=cur_thread_id, role="assistant", content=answer, tab_type="fund-qa")
+            except Exception as ps_err:
+                logger.debug("保存流式基金问答对话记录失败: %s", str(ps_err))
         except Exception as e:
             logger.error("流式问答异常: %s", str(e))
             yield f"data: {json.dumps({'error': str(e)}, ensure_ascii=False)}\n\n"
@@ -994,6 +1128,17 @@ async def wealth_advisor_stream(
                 chunk = para if i == 0 else '\n\n' + para
                 yield f"data: {json.dumps({'chunk': chunk}, ensure_ascii=False)}\n\n"
                 await asyncio.sleep(0.05)
+
+            # 持久化对话记录
+            if not result.get("error"):
+                try:
+                    tid = thread_id or f"wealth-advisor-{datetime.now().strftime('%Y%m%d%H%M%S')}"
+                    db.save_conversation(thread_id=tid, role="user", content=query,
+                                       customer_id=customer_id, processing_mode=mode, tab_type="wealth-advisor")
+                    db.save_conversation(thread_id=tid, role="assistant", content=response_text,
+                                       customer_id=customer_id, processing_mode=mode, tab_type="wealth-advisor")
+                except Exception as ps_err:
+                    logger.debug("保存流式财富顾问对话记录失败: %s", str(ps_err))
 
             yield f"data: {json.dumps({'done': True}, ensure_ascii=False)}\n\n"
         except asyncio.TimeoutError:
@@ -1122,7 +1267,7 @@ async def system_metrics():
     返回运行状态、请求统计、数据库大小等信息
     """
     global _total_requests, _rate_limited_count
-    db_size = os.path.getsize(str(db.DB_PATH)) / (1024 * 1024) if os.path.exists(str(db.DB_PATH)) else 0
+    db_size = db.get_database_size_mb()
 
     # 检查知识库状态
     kb_status = "未加载"
@@ -1153,7 +1298,7 @@ async def detailed_health():
         "status": "healthy",
         "timestamp": datetime.now().isoformat(),
         "checks": {
-            "database": "ok" if os.path.exists(str(db.DB_PATH)) else "error",
+            "database": "ok" if db.check_connection() else "error",
             "llm": "unknown",
             "knowledge_base": "unknown",
         },

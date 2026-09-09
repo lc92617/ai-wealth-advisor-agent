@@ -363,3 +363,131 @@ export async function loadThreadMessages(threadId: string): Promise<Array<{ role
   }
   return res.json()
 }
+
+/* ========== 聊天 SSE 流式接口 ========== */
+
+/** 流式请求的通用回调 */
+export interface ChatStreamHandlers {
+  /** 收到文本块（SSE chunk） */
+  onChunk?: (chunk: string) => void
+  /** 财富顾问：处理模式提示（reactive / deliberative） */
+  onMode?: (mode: string) => void
+}
+
+function buildChatStreamHeaders(apiKey?: string): HeadersInit {
+  const headers: HeadersInit = {}
+  const token = getAccessToken()
+  if (token) {
+    headers['Authorization'] = `Bearer ${token}`
+  } else if (apiKey) {
+    headers['X-API-Key'] = apiKey
+  }
+  return headers
+}
+
+/**
+ * 通用 SSE 流式消费：
+ * - 逐行解析 `data: {json}`，支持 chunk / mode / done / error 事件
+ * - 网络异常、HTTP 错误、服务端 error 事件均以 throw 形式上报
+ */
+async function consumeChatStream(
+  url: string,
+  handlers: ChatStreamHandlers,
+  apiKey?: string,
+  signal?: AbortSignal,
+): Promise<void> {
+  const controller = new AbortController()
+  const timeoutId = setTimeout(() => controller.abort(new Error('请求超时')), DEFAULT_TIMEOUT)
+  if (signal) {
+    if (signal.aborted) controller.abort()
+    else signal.addEventListener('abort', () => controller.abort(signal.reason))
+  }
+
+  try {
+    const response = await fetch(url, {
+      headers: buildChatStreamHeaders(apiKey),
+      signal: controller.signal,
+    })
+    if (!response.ok) {
+      const err = await response.json().catch(() => ({ detail: `请求失败 (HTTP ${response.status})` }))
+      throw new Error(err.detail || `HTTP ${response.status}`)
+    }
+
+    const reader = response.body?.getReader()
+    if (!reader) throw new Error('无法读取流数据')
+
+    const decoder = new TextDecoder()
+    let buffer = ''
+
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      if (controller.signal.aborted) break
+
+      buffer += decoder.decode(value, { stream: true })
+      const lines = buffer.split('\n')
+      buffer = lines.pop() || ''
+
+      for (const line of lines) {
+        if (!line.startsWith('data: ')) continue
+        let event: Record<string, unknown>
+        try {
+          event = JSON.parse(line.slice(6))
+        } catch {
+          continue
+        }
+        // 服务端主动返回错误
+        if (event.error) throw new Error(String(event.error))
+        // 财富顾问：处理模式提示
+        if (event.status === 'mode' && typeof event.mode === 'string') {
+          handlers.onMode?.(event.mode)
+        } else if (typeof event.chunk === 'string') {
+          handlers.onChunk?.(event.chunk)
+        }
+        if (event.done) return
+      }
+    }
+  } finally {
+    clearTimeout(timeoutId)
+  }
+}
+
+/** 基金问答流式接口（SSE） */
+export async function fundQAStream(
+  query: string,
+  threadId?: string,
+  apiKey?: string,
+  handlers?: ChatStreamHandlers,
+  signal?: AbortSignal,
+): Promise<void> {
+  const params = new URLSearchParams({ query })
+  if (threadId) params.set('thread_id', threadId)
+  return consumeChatStream(`${API_BASE}/fund-qa/stream?${params}`, handlers || {}, apiKey, signal)
+}
+
+/** 财富知识库问答流式接口（SSE） */
+export async function wealthKBStream(
+  query: string,
+  threadId?: string,
+  apiKey?: string,
+  handlers?: ChatStreamHandlers,
+  signal?: AbortSignal,
+): Promise<void> {
+  const params = new URLSearchParams({ query })
+  if (threadId) params.set('thread_id', threadId)
+  return consumeChatStream(`${API_BASE}/wealth-kb/stream?${params}`, handlers || {}, apiKey, signal)
+}
+
+/** 财富顾问流式接口（SSE） */
+export async function wealthAdvisorStream(
+  query: string,
+  customerId = 'customer1',
+  threadId?: string,
+  apiKey?: string,
+  handlers?: ChatStreamHandlers,
+  signal?: AbortSignal,
+): Promise<void> {
+  const params = new URLSearchParams({ query, customer_id: customerId })
+  if (threadId) params.set('thread_id', threadId)
+  return consumeChatStream(`${API_BASE}/wealth-advisor/stream?${params}`, handlers || {}, apiKey, signal)
+}

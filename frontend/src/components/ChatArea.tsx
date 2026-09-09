@@ -3,6 +3,7 @@ import { CheckCircle2, Loader2, Circle, ClipboardList, Search, Lightbulb, Users,
 import { useChatStore } from '../store'
 import { API_BASE } from '../api'
 import MessageBubble from './MessageBubble'
+import TypewriterBubble from './TypewriterBubble'
 import RiskQuestionnaire from './RiskQuestionnaire'
 import { MessageSkeleton } from './Skeleton'
 
@@ -40,6 +41,10 @@ interface Props {
   onRegenerate: () => void
   /** 点击快捷提问回调 */
   onSendPrompt?: (prompt: string) => void
+  /** 打字机当前已播放文本 */
+  typewriterText: string
+  /** 打字机是否正在播放 */
+  typewriterActive: boolean
 }
 
 const SCENE_GUIDES = {
@@ -81,7 +86,7 @@ const SCENE_GUIDES = {
   },
 }
 
-export default function ChatArea({ researchIndustry, researchHorizon, onIndustryChange, onHorizonChange, onRegenerate, onSendPrompt }: Props) {
+export default function ChatArea({ researchIndustry, researchHorizon, onIndustryChange, onHorizonChange, onRegenerate, onSendPrompt, typewriterText, typewriterActive }: Props) {
   const { messages, isLoading, isStreaming, researchStages, activeTab, customerId } = useChatStore()
   const bottomRef = useRef<HTMLDivElement>(null)
   const [showQuestionnaire, setShowQuestionnaire] = useState(false)
@@ -100,7 +105,7 @@ export default function ChatArea({ researchIndustry, researchHorizon, onIndustry
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' })
-  }, [messages, isLoading, researchStages])
+  }, [messages, isLoading, researchStages, typewriterText, typewriterActive])
 
   const guide = SCENE_GUIDES[activeTab]
   const GuideIcon = guide.icon
@@ -259,6 +264,11 @@ export default function ChatArea({ researchIndustry, researchHorizon, onIndustry
               onRegenerate={onRegenerate}
             />
           ))}
+
+          {/* 对话 SSE 流式打字机气泡 */}
+          {isStreaming && activeTab !== 'research' && (
+            <TypewriterBubble text={typewriterText} typing={typewriterActive} />
+          )}
 
           {/* 投研流式阶段进度 */}
           {isStreaming && researchStages.length > 0 && (

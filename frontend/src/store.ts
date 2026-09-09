@@ -172,9 +172,19 @@ export const useChatStore = create<ChatStore>((set, get) => {
     },
 
     newThread: () => {
-      const next = { threadId: uuid(), messages: [] as Message[], researchStages: [] as ResearchStage[] }
+      const state = get()
+      // 生成全新的会话线程，同时同步当前 Tab 的消息与线程缓存，
+      // 避免 tabThreadIds/tabMessages 中仍残留上一段对话的旧线程
+      const tid = uuid()
+      const next = {
+        threadId: tid,
+        messages: [] as Message[],
+        researchStages: [] as ResearchStage[],
+        tabMessages: { ...state.tabMessages, [state.activeTab]: [] as Message[] } as Record<TabType, Message[]>,
+        tabThreadIds: { ...state.tabThreadIds, [state.activeTab]: tid } as Record<TabType, string>,
+      }
       set(next)
-      persist({ ...get(), ...next })
+      persist({ ...state, ...next })
     },
 
     toggleTheme: () => {

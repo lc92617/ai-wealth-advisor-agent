@@ -25,6 +25,13 @@ services:
       - MCP_API_BASE=${MCP_API_BASE:-}
       - MCP_AUTH_TOKEN=${MCP_AUTH_TOKEN:-}
       - AUTH_COOKIE=${AUTH_COOKIE:-}
+      # OceanBase 数据库（MySQL 兼容协议）
+      - OB_HOST=${OB_HOST:-10.1.90.89}
+      - OB_PORT=${OB_PORT:-2883}
+      - OB_USER=${OB_USER:-}
+      - OB_PASSWORD=${OB_PASSWORD:-}
+      - OB_DATABASE=${OB_DATABASE:-wealth_advisor}
+      - DB_POOL_SIZE=${DB_POOL_SIZE:-8}
     volumes:
       - ./logs:/app/logs
       - ./data:/app/data

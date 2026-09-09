@@ -7,8 +7,9 @@ import SettingsPanel from './components/SettingsPanel'
 import LoginPanel from './components/LoginPanel'
 import ConversationHistory from './components/ConversationHistory'
 import { useChatStore, type ResearchStage } from './store'
-import { fundQA, researchStream, wealthAdvisor, wealthKB, getCurrentUser, loadThreadMessages, type AuthUser } from './api'
+import { fundQAStream, researchStream, wealthAdvisorStream, wealthKBStream, getCurrentUser, loadThreadMessages, type ChatStreamHandlers, type AuthUser } from './api'
 import { useKeyboardShortcuts } from './hooks/useKeyboardShortcuts'
+import useTypewriter from './hooks/useTypewriter'
 
 const ALL_STAGES: ResearchStage[] = [
   { key: 'perception', name: '感知阶段', status: 'pending', message: '等待开始' },
@@ -33,6 +34,15 @@ export default function App() {
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [loginOpen, setLoginOpen] = useState(false)
   const [historyOpen, setHistoryOpen] = useState(false)
+
+  // 打字机播放：SSE 流式回答逐字展示，播放完成后提交完整消息
+  const typewriter = useTypewriter({
+    onComplete: (fullText) => {
+      if (fullText.trim()) {
+        addMessage({ role: 'assistant', content: fullText })
+      }
+    },
+  })
 
   // 自动尝试登录（仅组件挂载时执行一次，避免依赖循环）
   useEffect(() => {
@@ -69,15 +79,57 @@ export default function App() {
 
       setLoading(true)
 
+      // 新一轮开始：立即清空打字机上一轮残留文本，
+      // 避免在“发送→首个 chunk”的等待期间把上一个答案重新展示一遍
+      if (activeTab !== 'research') {
+        typewriter.begin()
+      }
+
       try {
         let response = ''
 
-        if (activeTab === 'fund-qa') {
-          const res = await fundQA(message, threadId, apiKey || undefined, controller.signal)
-          response = res.answer
-        } else if (activeTab === 'wealth-kb') {
-          const res = await wealthKB(message, threadId, apiKey || undefined, controller.signal)
-          response = res.answer
+        // 对话类 Tab（fund-qa / wealth-kb / wealth-advisor）：走 SSE + 打字机
+        const runStreamingChat = async (
+          streamFn: (handlers: ChatStreamHandlers, signal: AbortSignal) => Promise<void>,
+          withModePrefix = false,
+        ) => {
+          let began = false
+          let modePrefix = ''
+          await streamFn(
+            {
+              onMode: (mode) => {
+                if (withModePrefix) {
+                  modePrefix = mode === 'reactive' ? '[快速响应] ' : '[深度分析] '
+                }
+              },
+              onChunk: (chunk) => {
+                if (!began) {
+                  began = true
+                  typewriter.begin()
+                  if (modePrefix) typewriter.append(modePrefix)
+                }
+                typewriter.append(chunk)
+              },
+            },
+            controller.signal,
+          )
+          // SSE 流结束：标记缓冲终点，待打字机播完剩余文本
+          typewriter.finish()
+          await typewriter.idle()
+        }
+
+        if (activeTab === 'fund-qa' || activeTab === 'wealth-kb') {
+          setStreaming(true)
+          try {
+            const isWealthKb = activeTab === 'wealth-kb'
+            await runStreamingChat((handlers, sig) =>
+              isWealthKb
+                ? wealthKBStream(message, threadId, apiKey || undefined, handlers, sig)
+                : fundQAStream(message, threadId, apiKey || undefined, handlers, sig),
+            )
+          } finally {
+            setStreaming(false)
+          }
         } else if (activeTab === 'research') {
           setStreaming(true)
           setResearchStages(ALL_STAGES.map((s) => ({ ...s, status: 'pending' as const, message: '等待开始' })))
@@ -103,16 +155,24 @@ export default function App() {
             setStreaming(false)
           }
         } else {
-          const res = await wealthAdvisor(message, customerId, threadId, apiKey || undefined, controller.signal)
-          response = res.error
-            ? `处理出错：${res.error}`
-            : `${res.processing_mode === 'reactive' ? '[快速响应]' : '[深度分析]'} ${res.response}`
+          // wealth-advisor：SSE + 打字机（mode 前缀先入缓冲）
+          setStreaming(true)
+          try {
+            await runStreamingChat(
+              (handlers, sig) =>
+                wealthAdvisorStream(message, customerId, threadId, apiKey || undefined, handlers, sig),
+              true,
+            )
+          } finally {
+            setStreaming(false)
+          }
         }
 
         if (response) {
           addMessage({ role: 'assistant', content: response })
         }
       } catch (err) {
+        typewriter.cancel()
         if (err instanceof DOMException && err.name === 'AbortError') {
           addToast({ type: 'info', message: '已停止生成' })
           return
@@ -138,7 +198,8 @@ export default function App() {
       }
     },
     [activeTab, customerId, apiKey, threadId, researchIndustry, researchHorizon,
-     addMessage, setLoading, setStreaming, setResearchStages, updateResearchStage],
+     addMessage, setLoading, setStreaming, setResearchStages, updateResearchStage,
+     typewriter.begin, typewriter.append, typewriter.finish, typewriter.cancel, typewriter.idle],
   )
 
   // 发送新消息
@@ -156,9 +217,10 @@ export default function App() {
       abortRef.current.abort()
       abortRef.current = null
     }
+    typewriter.cancel()
     setLoading(false)
     setStreaming(false)
-  }, [setLoading, setStreaming])
+  }, [typewriter.cancel, setLoading, setStreaming])
 
   // 重新生成
   const handleRegenerate = useCallback(() => {
@@ -226,6 +288,8 @@ export default function App() {
         onHorizonChange={setResearchHorizon}
         onRegenerate={handleRegenerate}
         onSendPrompt={handleSend}
+        typewriterText={typewriter.text}
+        typewriterActive={typewriter.active}
       />
       <InputArea
         onSend={handleSend}

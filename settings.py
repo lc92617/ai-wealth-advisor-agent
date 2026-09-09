@@ -53,6 +53,15 @@ class Settings(BaseSettings):
     # ---- 请求超时（秒）- 投研分析5阶段LLM调用需要较长时间 ----
     request_timeout: int = 600
 
+    # ---- OceanBase 数据库配置（MySQL 兼容协议，替代原 SQLite 存储）----
+    # OB_USER 形如: ria@cf_ria#obtest（用户名@租户名#集群名）
+    ob_host: str = "10.1.90.89"
+    ob_port: int = 2883
+    ob_user: str = ""
+    ob_password: str = ""
+    ob_database: str = "wealth_advisor"
+    db_pool_size: int = 8  # 本地连接池大小（不要超过 OceanBase 租户连接数上限）
+
     # ---- 日志配置 ----
     log_file: str = "logs/app.log"
     log_max_bytes: int = 10 * 1024 * 1024  # 10MB

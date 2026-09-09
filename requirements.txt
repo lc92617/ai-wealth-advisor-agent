@@ -17,6 +17,9 @@ dashscope>=1.14.0
 pydantic>=2.0.0
 pydantic-settings>=2.0.0
 
+# OceanBase 数据库驱动（MySQL 兼容协议）
+PyMySQL>=1.1.0
+
 # Web API服务
 fastapi>=0.100.0
 uvicorn>=0.23.0

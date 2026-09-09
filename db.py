@@ -1,190 +1,413 @@
 """
-共享数据库模块 - SQLite持久化存储
-替换原有的JSON文件存储，提供对话记录、客户画像、投研报告的持久化。
+共享数据库模块 - OceanBase (MySQL 兼容协议) 持久化存储
+替代原有的 SQLite / JSON 存储，提供用户、客户画像、对话记录、投研报告的持久化。
 
 数据库表：
+- users: 用户（JWT 认证）
 - customer_profiles: 客户画像
 - conversations: 对话记录
 - research_reports: 投研报告
+
+连接配置（来自 settings.py / .env，环境变量 OB_HOST / OB_PORT / OB_USER / OB_PASSWORD / OB_DATABASE）：
+  OB_HOST       OceanBase OBProxy 地址
+  OB_PORT       OceanBase OBProxy 端口（默认 2883）
+  OB_USER       形如 ria@cf_ria#obtest（用户名@租户名#集群名）
+  OB_PASSWORD   数据库密码
+  OB_DATABASE   目标库名（不存在时首次连接自动创建，默认 wealth_advisor）
 """
-import os
-import sqlite3
-import json
 import logging
+import queue
 import threading
-from contextlib import contextmanager
-from datetime import datetime
-from typing import Optional, List, Dict, Any
-from pathlib import Path
+from datetime import datetime, date, time as dtime
+from decimal import Decimal
+from typing import Any, Dict, List, Optional, Tuple
+
+import pymysql
+import pymysql.cursors
+
+from settings import settings
 
 logger = logging.getLogger(__name__)
 
-DB_DIR = Path("data")
-DB_PATH = DB_DIR / "wealth_advisor.db"
+# ========== 连接池配置 ==========
+# OceanBase OBProxy 最大连接数通常较充足，这里限制本地连接池上限
+POOL_SIZE = max(2, getattr(settings, "db_pool_size", 8))
+POOL_WAIT_TIMEOUT = 30  # 秒，池满时等待归还连接的超时时间
 
-# 连接池：使用线程本地存储，每个线程维护一个连接（WAL模式下安全）
-_local = threading.local()
+_pool_queue: "queue.Queue[pymysql.connections.Connection]" = queue.Queue(maxsize=POOL_SIZE)
+_pool_lock = threading.RLock()
+_pool_total = 0  # 当前已创建（含已借出）的连接总数
 
 
-def get_connection() -> sqlite3.Connection:
-    """
-    获取数据库连接（连接池复用）
-    每个线程维护一个连接，WAL模式下支持并发读写
-    :return: sqlite3连接对象
-    """
-    # 获取或创建线程本地连接
-    conn = getattr(_local, 'connection', None)
-    if conn is None:
-        DB_DIR.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(str(DB_PATH))
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL")  # 提升并发性能
-        conn.execute("PRAGMA foreign_keys=ON")
-        _local.connection = conn
+def _is_alive(conn: pymysql.connections.Connection) -> bool:
+    """检查连接是否仍存活（不自动重连，异常则丢弃该连接）"""
+    try:
+        conn.ping()
+        return True
+    except Exception:
+        return False
+
+
+def _close_silently(conn: Optional[pymysql.connections.Connection]):
+    try:
+        if conn is not None:
+            conn.close()
+    except Exception:
+        pass
+
+
+def _new_connection() -> pymysql.connections.Connection:
+    """创建一条新的 OceanBase 连接（会话时区对齐北京时间，与原 SQLite 本地时间语义一致）"""
+    if not settings.ob_user or not settings.ob_password:
+        raise RuntimeError(
+            "未配置 OceanBase 连接信息，请在 .env 中设置 OB_USER / OB_PASSWORD（OB_HOST / OB_PORT / OB_DATABASE 可选）"
+        )
+    conn = pymysql.connect(
+        host=settings.ob_host,
+        port=int(settings.ob_port),
+        user=settings.ob_user,
+        password=settings.ob_password,
+        database=settings.ob_database or None,
+        charset="utf8mb4",
+        cursorclass=pymysql.cursors.DictCursor,
+        autocommit=True,
+        connect_timeout=10,
+        read_timeout=120,
+        write_timeout=120,
+    )
+    with conn.cursor() as cur:
+        cur.execute("SET time_zone = '+08:00'")
     return conn
 
 
+def get_connection() -> pymysql.connections.Connection:
+    """
+    从连接池获取一条可用连接（池满则等待）。
+    兼容旧接口名；使用完成后必须调用 release_connection(conn) 归还。
+    """
+    return _acquire()
+
+
+def _acquire() -> pymysql.connections.Connection:
+    """从池中借出连接；若无空闲则创建（未达上限）或阻塞等待"""
+    global _pool_total
+    while True:
+        conn = None
+        try:
+            conn = _pool_queue.get_nowait()
+        except queue.Empty:
+            pass
+
+        if conn is not None and _is_alive(conn):
+            return conn
+        if conn is not None:
+            with _pool_lock:
+                _pool_total = max(0, _pool_total - 1)
+            _close_silently(conn)
+            continue
+
+        with _pool_lock:
+            if _pool_total < POOL_SIZE:
+                _pool_total += 1
+                try:
+                    return _new_connection()
+                except Exception:
+                    _pool_total = max(0, _pool_total - 1)
+                    raise
+
+        # 池已满且无空闲连接：等待其他调用方归还
+        try:
+            conn = _pool_queue.get(timeout=POOL_WAIT_TIMEOUT)
+        except queue.Empty:
+            raise RuntimeError("数据库连接池已满，等待连接超时") from None
+        if _is_alive(conn):
+            return conn
+        with _pool_lock:
+            _pool_total = max(0, _pool_total - 1)
+        _close_silently(conn)
+
+
+def release_connection(conn: Optional[pymysql.connections.Connection]):
+    """归还连接到池中；若池已满则关闭该连接"""
+    if conn is None:
+        return
+    try:
+        conn.rollback()  # 丢弃残留事务，避免污染复用连接
+    except Exception:
+        pass
+    try:
+        _pool_queue.put_nowait(conn)
+    except queue.Full:
+        global _pool_total
+        with _pool_lock:
+            _pool_total = max(0, _pool_total - 1)
+        _close_silently(conn)
+
+
 def close_all_connections():
+    """清空并关闭连接池（用于应用退出时清理）"""
+    global _pool_total
+    while True:
+        try:
+            conn = _pool_queue.get_nowait()
+        except queue.Empty:
+            break
+        _close_silently(conn)
+    with _pool_lock:
+        _pool_total = 0
+    logger.info("OceanBase 连接池已关闭")
+
+
+# ========== 建表 DDL（OceanBase MySQL 兼容语法，幂等） ==========
+
+_SCHEMA_STATEMENTS: List[str] = [
+    # 用户表（JWT认证）
     """
-    关闭所有线程本地连接（用于应用关闭时清理）
+    CREATE TABLE IF NOT EXISTS users (
+        id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+        username VARCHAR(64) NOT NULL,
+        password_hash VARCHAR(255) NOT NULL,
+        display_name VARCHAR(100) NOT NULL DEFAULT '',
+        email VARCHAR(150) NOT NULL DEFAULT '',
+        role VARCHAR(20) NOT NULL DEFAULT 'user',
+        is_active TINYINT NOT NULL DEFAULT 1,
+        created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        PRIMARY KEY (id),
+        UNIQUE KEY uk_users_username (username),
+        CONSTRAINT chk_users_role CHECK (role IN ('user', 'admin'))
+    ) DEFAULT CHARSET=utf8mb4
+    """,
+    # 客户画像表
     """
-    # 无法遍历所有线程，提供显式关闭方法
-    conn = getattr(_local, 'connection', None)
-    if conn:
-        conn.close()
-        _local.connection = None
-        logger.info("数据库连接已关闭")
+    CREATE TABLE IF NOT EXISTS customer_profiles (
+        customer_id VARCHAR(64) NOT NULL,
+        name VARCHAR(100) NOT NULL,
+        risk_tolerance VARCHAR(32) NOT NULL DEFAULT '平衡型',
+        investment_experience VARCHAR(32) NOT NULL DEFAULT '一般',
+        investment_horizon VARCHAR(32) NOT NULL DEFAULT '中期',
+        investment_amount VARCHAR(32) NOT NULL DEFAULT '50-100万',
+        focus_sectors VARCHAR(255) NOT NULL DEFAULT '科技,消费',
+        age INT NOT NULL DEFAULT 35,
+        occupation VARCHAR(128) NOT NULL DEFAULT '',
+        annual_income VARCHAR(64) NOT NULL DEFAULT '',
+        created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        PRIMARY KEY (customer_id)
+    ) DEFAULT CHARSET=utf8mb4
+    """,
+    # 对话记录表
+    """
+    CREATE TABLE IF NOT EXISTS conversations (
+        id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+        thread_id VARCHAR(128) NOT NULL,
+        customer_id VARCHAR(64) NULL,
+        role VARCHAR(20) NOT NULL,
+        content LONGTEXT NOT NULL,
+        processing_mode VARCHAR(64) NOT NULL DEFAULT '',
+        tab_type VARCHAR(32) NOT NULL DEFAULT 'fund-qa',
+        created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        PRIMARY KEY (id),
+        KEY idx_conv_thread (thread_id),
+        KEY idx_conv_customer (customer_id),
+        CONSTRAINT chk_conv_role CHECK (role IN ('user', 'assistant', 'system'))
+    ) DEFAULT CHARSET=utf8mb4
+    """,
+    # 投研报告表
+    """
+    CREATE TABLE IF NOT EXISTS research_reports (
+        id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+        topic VARCHAR(255) NOT NULL,
+        industry VARCHAR(32) NOT NULL DEFAULT '综合',
+        horizon VARCHAR(32) NOT NULL DEFAULT '中期',
+        report_content LONGTEXT NOT NULL,
+        status VARCHAR(32) NOT NULL DEFAULT 'completed',
+        error LONGTEXT NULL,
+        created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        PRIMARY KEY (id),
+        KEY idx_report_topic (topic(191))
+    ) DEFAULT CHARSET=utf8mb4
+    """,
+]
+
+
+def _ensure_database():
+    """若目标库不存在则自动创建（OceanBase MySQL 租户内需具备建库权限）"""
+    db_name = (settings.ob_database or "").strip().strip("`")
+    if not db_name:
+        raise RuntimeError("未配置 OceanBase 目标数据库（OB_DATABASE）")
+    bootstrap = pymysql.connect(
+        host=settings.ob_host,
+        port=int(settings.ob_port),
+        user=settings.ob_user,
+        password=settings.ob_password,
+        database=None,
+        charset="utf8mb4",
+        autocommit=True,
+        connect_timeout=10,
+    )
+    try:
+        with bootstrap.cursor() as cur:
+            cur.execute(
+                "CREATE DATABASE IF NOT EXISTS `%s` DEFAULT CHARACTER SET utf8mb4" % db_name
+            )
+    finally:
+        bootstrap.close()
 
 
 def init_db():
-    """
-    初始化数据库表结构
-    """
-    conn = get_connection()
+    """初始化数据库与表结构（幂等，可重复调用）"""
+    _ensure_database()
+    conn = _acquire()
     try:
-        conn.executescript("""
-            -- 用户表（JWT认证）
-            CREATE TABLE IF NOT EXISTS users (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                username TEXT NOT NULL UNIQUE,
-                password_hash TEXT NOT NULL,
-                display_name TEXT DEFAULT '',
-                email TEXT DEFAULT '',
-                role TEXT DEFAULT 'user' CHECK(role IN ('user', 'admin')),
-                is_active INTEGER DEFAULT 1,
-                created_at TEXT DEFAULT (datetime('now', 'localtime')),
-                updated_at TEXT DEFAULT (datetime('now', 'localtime'))
-            );
-
-            -- 客户画像表
-            CREATE TABLE IF NOT EXISTS customer_profiles (
-                customer_id TEXT PRIMARY KEY,
-                name TEXT NOT NULL,
-                risk_tolerance TEXT DEFAULT '平衡型',
-                investment_experience TEXT DEFAULT '一般',
-                investment_horizon TEXT DEFAULT '中期',
-                investment_amount TEXT DEFAULT '50-100万',
-                focus_sectors TEXT DEFAULT '科技,消费',
-                age INTEGER DEFAULT 35,
-                occupation TEXT DEFAULT '',
-                annual_income TEXT DEFAULT '',
-                created_at TEXT DEFAULT (datetime('now', 'localtime')),
-                updated_at TEXT DEFAULT (datetime('now', 'localtime'))
-            );
-
-            -- 对话记录表
-            CREATE TABLE IF NOT EXISTS conversations (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                thread_id TEXT NOT NULL,
-                customer_id TEXT,
-                role TEXT NOT NULL CHECK(role IN ('user', 'assistant', 'system')),
-                content TEXT NOT NULL,
-                processing_mode TEXT DEFAULT '',
-                tab_type TEXT DEFAULT 'fund-qa',
-                created_at TEXT DEFAULT (datetime('now', 'localtime')),
-                FOREIGN KEY (customer_id) REFERENCES customer_profiles(customer_id)
-            );
-            CREATE INDEX IF NOT EXISTS idx_conv_thread ON conversations(thread_id);
-            CREATE INDEX IF NOT EXISTS idx_conv_customer ON conversations(customer_id);
-
-            -- 投研报告表
-            CREATE TABLE IF NOT EXISTS research_reports (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                topic TEXT NOT NULL,
-                industry TEXT DEFAULT '综合',
-                horizon TEXT DEFAULT '中期',
-                report_content TEXT NOT NULL,
-                status TEXT DEFAULT 'completed',
-                error TEXT,
-                created_at TEXT DEFAULT (datetime('now', 'localtime'))
-            );
-            CREATE INDEX IF NOT EXISTS idx_report_topic ON research_reports(topic);
-        """)
-        conn.commit()
-        logger.info("数据库初始化完成: %s", DB_PATH)
+        with conn.cursor() as cur:
+            for ddl in _SCHEMA_STATEMENTS:
+                cur.execute(ddl)
+        logger.info("OceanBase 数据库表初始化完成: %s@%s/%s",
+                    settings.ob_host, settings.ob_port, settings.ob_database)
     finally:
-            # 连接池复用，不关闭连接
-            pass
+        release_connection(conn)
 
 
 def _insert_default_profiles():
-    """
-    插入默认客户画像（仅在表为空时执行）
-    """
-    conn = get_connection()
+    """插入默认客户画像（仅在表为空时执行）"""
+    conn = _acquire()
     try:
-        existing = conn.execute("SELECT COUNT(*) FROM customer_profiles").fetchone()[0]
-        if existing > 0:
+        row = _fetch_one(conn, "SELECT COUNT(*) AS cnt FROM customer_profiles")
+        if row and row.get("cnt", 0) > 0:
             return
-        defaults = [
+        defaults: List[Tuple] = [
             ("customer1", "张三", "平衡型", "一般", "中期", "50-100万", "科技,消费", 35, "工程师", "30-50万"),
             ("customer2", "李四", "进取型", "丰富", "长期", "100万以上", "科技,新能源,医药", 42, "企业高管", "100万以上"),
         ]
-        conn.executemany(
+        _executemany(
+            conn,
             "INSERT INTO customer_profiles (customer_id, name, risk_tolerance, investment_experience, "
             "investment_horizon, investment_amount, focus_sectors, age, occupation, annual_income) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?)",
-            defaults
+            "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+            defaults,
         )
-        conn.commit()
         logger.info("默认客户画像已插入")
     finally:
-            # 连接池复用，不关闭连接
-            pass
+        release_connection(conn)
+
+
+# ========== 底层执行助手（统一序列化 DATETIME -> str，与旧 SQLite 输出格式一致） ==========
+
+def _to_scalar(value: Any) -> Any:
+    """将 MySQL 返回的 DATETIME/日期等对象转为与原 SQLite 一致的字符串格式"""
+    if isinstance(value, datetime):
+        return value.strftime("%Y-%m-%d %H:%M:%S")
+    if isinstance(value, (date, dtime)):
+        return str(value)
+    if isinstance(value, Decimal):
+        return float(value)
+    return value
+
+
+def _clean_row(row: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    return {k: _to_scalar(v) for k, v in row.items()} if row else None
+
+
+def _fetch_one(conn, sql: str, params: tuple = ()) -> Optional[Dict[str, Any]]:
+    with conn.cursor() as cur:
+        cur.execute(sql, params)
+        return _clean_row(cur.fetchone())
+
+
+def _fetch_all(conn, sql: str, params: tuple = ()) -> List[Dict[str, Any]]:
+    with conn.cursor() as cur:
+        cur.execute(sql, params)
+        rows = cur.fetchall()
+    return [_clean_row(r) for r in rows]
+
+
+def _execute(conn, sql: str, params: tuple = ()) -> int:
+    """执行写操作，返回受影响行数"""
+    with conn.cursor() as cur:
+        cur.execute(sql, params)
+        return cur.rowcount
+
+
+def _execute_lastid(conn, sql: str, params: tuple = ()) -> int:
+    """执行 INSERT 并返回自增主键"""
+    with conn.cursor() as cur:
+        cur.execute(sql, params)
+        return cur.lastrowid
+
+
+def _executemany(conn, sql: str, seq: list) -> None:
+    with conn.cursor() as cur:
+        cur.executemany(sql, seq)
+
+
+# ========== 数据库健康检查（供系统监控端点使用） ==========
+
+def check_connection() -> bool:
+    """探测数据库连通性（SELECT 1）"""
+    conn = None
+    try:
+        conn = _acquire()
+        with conn.cursor() as cur:
+            cur.execute("SELECT 1")
+            cur.fetchone()
+        return True
+    except Exception as e:
+        logger.error("OceanBase 连通性检查失败: %s", e)
+        return False
+    finally:
+        release_connection(conn)
+
+
+def get_database_size_mb() -> float:
+    """估算当前数据库占用空间（MB）。统计不可用时返回 0.0"""
+    conn = None
+    try:
+        conn = _acquire()
+        row = _fetch_one(
+            conn,
+            "SELECT COALESCE(SUM(data_length + index_length), 0) AS total_bytes "
+            "FROM information_schema.tables WHERE table_schema = %s",
+            (settings.ob_database,),
+        )
+        total_bytes = row.get("total_bytes", 0) if row else 0
+        return round(float(total_bytes) / (1024 * 1024), 2)
+    except Exception as e:
+        logger.debug("获取数据库大小失败（忽略）: %s", e)
+        return 0.0
+    finally:
+        release_connection(conn)
 
 
 # ========== 客户画像CRUD ==========
 
 def get_all_profiles() -> List[Dict[str, Any]]:
     """获取所有客户画像"""
-    conn = get_connection()
+    conn = _acquire()
     try:
-        rows = conn.execute("SELECT * FROM customer_profiles ORDER BY created_at DESC").fetchall()
-        return [dict(r) for r in rows]
+        return _fetch_all(conn, "SELECT * FROM customer_profiles ORDER BY created_at DESC")
     finally:
-            # 连接池复用，不关闭连接
-            pass
+        release_connection(conn)
 
 
 def get_profile(customer_id: str) -> Optional[Dict[str, Any]]:
     """获取指定客户画像"""
-    conn = get_connection()
+    conn = _acquire()
     try:
-        row = conn.execute("SELECT * FROM customer_profiles WHERE customer_id=?", (customer_id,)).fetchone()
-        return dict(row) if row else None
+        return _fetch_one(conn, "SELECT * FROM customer_profiles WHERE customer_id=%s", (customer_id,))
     finally:
-            # 连接池复用，不关闭连接
-            pass
+        release_connection(conn)
 
 
 def create_profile(profile: Dict[str, Any]) -> Dict[str, Any]:
     """创建客户画像"""
-    conn = get_connection()
+    conn = _acquire()
     try:
-        conn.execute(
+        _execute(
+            conn,
             "INSERT INTO customer_profiles (customer_id, name, risk_tolerance, investment_experience, "
             "investment_horizon, investment_amount, focus_sectors, age, occupation, annual_income) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?)",
+            "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
             (
                 profile["customer_id"], profile["name"],
                 profile.get("risk_tolerance", "平衡型"),
@@ -195,23 +418,23 @@ def create_profile(profile: Dict[str, Any]) -> Dict[str, Any]:
                 profile.get("age", 35),
                 profile.get("occupation", ""),
                 profile.get("annual_income", ""),
-            )
+            ),
         )
-        conn.commit()
-        return get_profile(profile["customer_id"])
+        return _fetch_one(conn, "SELECT * FROM customer_profiles WHERE customer_id=%s",
+                          (profile["customer_id"],)) or profile
     finally:
-            # 连接池复用，不关闭连接
-            pass
+        release_connection(conn)
 
 
 def update_profile(customer_id: str, profile: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     """更新客户画像"""
-    conn = get_connection()
+    conn = _acquire()
     try:
-        conn.execute(
-            "UPDATE customer_profiles SET name=?, risk_tolerance=?, investment_experience=?, "
-            "investment_horizon=?, investment_amount=?, focus_sectors=?, age=?, occupation=?, "
-            "annual_income=?, updated_at=datetime('now','localtime') WHERE customer_id=?",
+        _execute(
+            conn,
+            "UPDATE customer_profiles SET name=%s, risk_tolerance=%s, investment_experience=%s, "
+            "investment_horizon=%s, investment_amount=%s, focus_sectors=%s, age=%s, occupation=%s, "
+            "annual_income=%s, updated_at=NOW() WHERE customer_id=%s",
             (
                 profile.get("name", ""),
                 profile.get("risk_tolerance", "平衡型"),
@@ -223,25 +446,20 @@ def update_profile(customer_id: str, profile: Dict[str, Any]) -> Optional[Dict[s
                 profile.get("occupation", ""),
                 profile.get("annual_income", ""),
                 customer_id,
-            )
+            ),
         )
-        conn.commit()
-        return get_profile(customer_id)
+        return _fetch_one(conn, "SELECT * FROM customer_profiles WHERE customer_id=%s", (customer_id,))
     finally:
-            # 连接池复用，不关闭连接
-            pass
+        release_connection(conn)
 
 
 def delete_profile(customer_id: str) -> bool:
     """删除客户画像"""
-    conn = get_connection()
+    conn = _acquire()
     try:
-        cursor = conn.execute("DELETE FROM customer_profiles WHERE customer_id=?", (customer_id,))
-        conn.commit()
-        return cursor.rowcount > 0
+        return _execute(conn, "DELETE FROM customer_profiles WHERE customer_id=%s", (customer_id,)) > 0
     finally:
-            # 连接池复用，不关闭连接
-            pass
+        release_connection(conn)
 
 
 # ========== 对话记录 ==========
@@ -255,48 +473,50 @@ def save_conversation(
     tab_type: str = "fund-qa"
 ):
     """保存一条对话记录"""
-    conn = get_connection()
+    conn = _acquire()
     try:
-        conn.execute(
+        _execute(
+            conn,
             "INSERT INTO conversations (thread_id, customer_id, role, content, processing_mode, tab_type) "
-            "VALUES (?,?,?,?,?,?)",
-            (thread_id, customer_id, role, content, processing_mode, tab_type)
+            "VALUES (%s,%s,%s,%s,%s,%s)",
+            (thread_id, customer_id, role, content, processing_mode, tab_type),
         )
-        conn.commit()
     finally:
-            # 连接池复用，不关闭连接
-            pass
+        release_connection(conn)
 
 
 def get_conversation_history(thread_id: str, limit: int = 50) -> List[Dict[str, Any]]:
     """获取对话历史"""
-    conn = get_connection()
+    conn = _acquire()
     try:
-        rows = conn.execute(
-            "SELECT * FROM conversations WHERE thread_id=? ORDER BY created_at ASC LIMIT ?",
-            (thread_id, limit)
-        ).fetchall()
-        return [dict(r) for r in rows]
+        return _fetch_all(
+            conn,
+            "SELECT * FROM conversations WHERE thread_id=%s ORDER BY created_at ASC, id ASC LIMIT %s",
+            (thread_id, limit),
+        )
     finally:
-            # 连接池复用，不关闭连接
-            pass
+        release_connection(conn)
 
 
 def get_all_threads(limit: int = 50, offset: int = 0) -> List[Dict[str, Any]]:
     """获取所有对话线程摘要（含第一条用户消息作为标题，支持分页）"""
-    conn = get_connection()
+    conn = _acquire()
     try:
-        rows = conn.execute(
-            "SELECT thread_id, customer_id, tab_type, MIN(created_at) as started_at, "
-            "MAX(created_at) as last_active, COUNT(*) as message_count, "
-            "(SELECT content FROM conversations c2 WHERE c2.thread_id = c1.thread_id AND c2.role = 'user' ORDER BY c2.created_at ASC LIMIT 1) as first_message "
-            "FROM conversations c1 GROUP BY thread_id ORDER BY last_active DESC LIMIT ? OFFSET ?",
-            (limit, offset)
-        ).fetchall()
-        return [dict(r) for r in rows]
+        return _fetch_all(
+            conn,
+            "SELECT c1.thread_id, c1.customer_id, c1.tab_type, "
+            "MIN(c1.created_at) AS started_at, MAX(c1.created_at) AS last_active, "
+            "COUNT(*) AS message_count, "
+            "(SELECT c2.content FROM conversations c2 "
+            " WHERE c2.thread_id = c1.thread_id AND c2.role = 'user' "
+            " ORDER BY c2.created_at ASC, c2.id ASC LIMIT 1) AS first_message "
+            "FROM conversations c1 "
+            "GROUP BY c1.thread_id, c1.customer_id, c1.tab_type "
+            "ORDER BY last_active DESC LIMIT %s OFFSET %s",
+            (limit, offset),
+        )
     finally:
-        # 连接池复用，不关闭连接
-        pass
+        release_connection(conn)
 
 
 def delete_thread(thread_id: str) -> bool:
@@ -305,70 +525,57 @@ def delete_thread(thread_id: str) -> bool:
     :param thread_id: 线程ID
     :return: 是否成功删除
     """
-    conn = get_connection()
+    conn = _acquire()
     try:
-        cursor = conn.execute("DELETE FROM conversations WHERE thread_id = ?", (thread_id,))
-        conn.commit()
-        deleted = cursor.rowcount > 0
+        deleted = _execute(conn, "DELETE FROM conversations WHERE thread_id = %s", (thread_id,)) > 0
         if deleted:
-            logger.info("已删除对话线程: %s (%d条消息)", thread_id, cursor.rowcount)
+            logger.info("已删除对话线程: %s", thread_id)
         return deleted
     except Exception as e:
         logger.error("删除对话线程失败: %s", str(e))
         return False
+    finally:
+        release_connection(conn)
 
 
 # ========== 投研报告 ==========
 
 def save_report(topic: str, report: str, industry: str = "综合", horizon: str = "中期",
                 status: str = "completed", error: Optional[str] = None) -> int:
-    """保存投研报告"""
-    conn = get_connection()
+    """保存投研报告，返回报告ID"""
+    conn = _acquire()
     try:
-        cursor = conn.execute(
+        return _execute_lastid(
+            conn,
             "INSERT INTO research_reports (topic, industry, horizon, report_content, status, error) "
-            "VALUES (?,?,?,?,?,?)",
-            (topic, industry, horizon, report, status, error)
+            "VALUES (%s,%s,%s,%s,%s,%s)",
+            (topic, industry, horizon, report, status, error),
         )
-        conn.commit()
-        return cursor.lastrowid
     finally:
-            # 连接池复用，不关闭连接
-            pass
+        release_connection(conn)
 
 
 def get_reports(limit: int = 20) -> List[Dict[str, Any]]:
     """获取最近投研报告列表"""
-    conn = get_connection()
+    conn = _acquire()
     try:
-        rows = conn.execute(
+        return _fetch_all(
+            conn,
             "SELECT id, topic, industry, horizon, status, created_at "
-            "FROM research_reports ORDER BY created_at DESC LIMIT ?",
-            (limit,)
-        ).fetchall()
-        return [dict(r) for r in rows]
+            "FROM research_reports ORDER BY created_at DESC LIMIT %s",
+            (limit,),
+        )
     finally:
-            # 连接池复用，不关闭连接
-            pass
+        release_connection(conn)
 
 
 def get_report(report_id: int) -> Optional[Dict[str, Any]]:
     """获取指定报告完整内容"""
-    conn = get_connection()
+    conn = _acquire()
     try:
-        row = conn.execute("SELECT * FROM research_reports WHERE id=?", (report_id,)).fetchone()
-        return dict(row) if row else None
+        return _fetch_one(conn, "SELECT * FROM research_reports WHERE id=%s", (report_id,))
     finally:
-            # 连接池复用，不关闭连接
-            pass
-
-
-# 启动时自动初始化
-try:
-    init_db()
-    _insert_default_profiles()
-except Exception as e:
-    logger.warning("数据库自动初始化失败: %s（将在首次调用时重试）", e)
+        release_connection(conn)
 
 
 # ========== 用户认证CRUD ==========
@@ -382,55 +589,47 @@ def create_user(username: str, password_hash: str, display_name: str = "", email
     :param email: 邮箱
     :return: 创建的用户信息，用户名已存在则返回None
     """
-    conn = get_connection()
+    conn = _acquire()
     try:
-        conn.execute(
-            "INSERT INTO users (username, password_hash, display_name, email) VALUES (?,?,?,?)",
-            (username, password_hash, display_name, email)
+        _execute(
+            conn,
+            "INSERT INTO users (username, password_hash, display_name, email) VALUES (%s,%s,%s,%s)",
+            (username, password_hash, display_name, email),
         )
-        conn.commit()
-        row = conn.execute("SELECT id, username, display_name, email, role, created_at FROM users WHERE username=?",
-                          (username,)).fetchone()
-        return dict(row) if row else None
-    except sqlite3.IntegrityError:
+        return _fetch_one(
+            conn,
+            "SELECT id, username, display_name, email, role, created_at FROM users WHERE username=%s",
+            (username,),
+        )
+    except pymysql.err.IntegrityError:
         logger.warning("用户名已存在: %s", username)
         return None
     finally:
-            # 连接池复用，不关闭连接
-            pass
+        release_connection(conn)
 
 
 def get_user_by_username(username: str) -> Optional[Dict[str, Any]]:
-    """
-    根据用户名获取用户信息（含密码哈希）
-    :param username: 用户名
-    :return: 用户完整信息
-    """
-    conn = get_connection()
+    """根据用户名获取用户信息（含密码哈希）"""
+    conn = _acquire()
     try:
-        row = conn.execute("SELECT * FROM users WHERE username=? AND is_active=1", (username,)).fetchone()
-        return dict(row) if row else None
+        return _fetch_one(
+            conn, "SELECT * FROM users WHERE username=%s AND is_active=1", (username,))
     finally:
-            # 连接池复用，不关闭连接
-            pass
+        release_connection(conn)
 
 
 def get_user_by_id(user_id: int) -> Optional[Dict[str, Any]]:
-    """
-    根据用户ID获取用户公开信息
-    :param user_id: 用户ID
-    :return: 用户公开信息
-    """
-    conn = get_connection()
+    """根据用户ID获取用户公开信息"""
+    conn = _acquire()
     try:
-        row = conn.execute(
-            "SELECT id, username, display_name, email, role, created_at FROM users WHERE id=? AND is_active=1",
-            (user_id,)
-        ).fetchone()
-        return dict(row) if row else None
+        return _fetch_one(
+            conn,
+            "SELECT id, username, display_name, email, role, created_at "
+            "FROM users WHERE id=%s AND is_active=1",
+            (user_id,),
+        )
     finally:
-            # 连接池复用，不关闭连接
-            pass
+        release_connection(conn)
 
 
 def update_user(user_id: int, **kwargs) -> bool:
@@ -444,13 +643,21 @@ def update_user(user_id: int, **kwargs) -> bool:
     updates = {k: v for k, v in kwargs.items() if k in allowed}
     if not updates:
         return False
-    set_clause = ", ".join(f"{k}=?" for k in updates)
-    values = list(updates.values()) + [user_id]
-    conn = get_connection()
+    set_clause = ", ".join(f"{k}=%s" for k in updates)
+    values: List[Any] = list(updates.values()) + [user_id]
+    conn = _acquire()
     try:
-        conn.execute(f"UPDATE users SET {set_clause}, updated_at=datetime('now','localtime') WHERE id=?", values)
-        conn.commit()
+        _execute(conn, f"UPDATE users SET {set_clause}, updated_at=NOW() WHERE id=%s", tuple(values))
         return True
     finally:
-            # 连接池复用，不关闭连接
-            pass
+        release_connection(conn)
+
+
+# ========== 连接池初始化与启动时自动初始化 ==========
+
+# 启动时自动初始化（失败仅告警，不影响进程启动；连接池会在后续调用时按需创建连接）
+try:
+    init_db()
+    _insert_default_profiles()
+except Exception as e:
+    logger.warning("OceanBase 自动初始化失败: %s（请检查 OB_HOST/OB_PORT/OB_USER/OB_PASSWORD/OB_DATABASE 配置）", e)

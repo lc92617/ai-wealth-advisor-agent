@@ -24,6 +24,7 @@ from __future__ import annotations
 import logging
 import os
 import sys
+from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional
 
@@ -76,6 +77,7 @@ SYSTEM_PROMPT = """你是"智能投顾助手"，基于专业的金融数据与�
 
 ## 工作原则
 
+- **时间基准**：你无法直接感知当前时间。凡涉及「今天」「现在」「最新」「今年以来」「近期」等相对时间的问题，先调用 get_current_time 工具确认当前日期，再基于该时间基准回答或查询。
 - **真实数据优先**：用户问行情、个股、基金、研报、新闻、资讯时，调用对应 MCP 工具，不要凭记忆编造数据。
 - **无需工具就别调**：寒暄、问候等问题，可直接回答，不浪费工具调用。
 - **不要重复调用**：同一个工具同一参数只调一次；前一次调用已拿到结果就不要再调。
@@ -96,6 +98,7 @@ SYSTEM_PROMPT = """你是"智能投顾助手"，基于专业的金融数据与�
 SOURCE_TONGHUASHUN    = "同花顺"   # 内置 MCP 聚合通道（4 个）
 SOURCE_EASTMONEY      = "东方财富" # 东方财富 MCP（动态工具，按需挂载）
 SOURCE_COMEIN         = "Comein数据集团" # Comein MCP 数据集团（动态工具，按需挂载）
+SOURCE_SYSTEM         = "系统内置" # 本地内置工具（如获取当前时间）
 
 
 # ---------------------------------------------------------------------------
@@ -241,7 +244,26 @@ class FundQAAssistant:
             """
             return _safe_mcp_search("search", query)
 
+        @tool(
+            description=(
+                "获取当前系统日期和时间。"
+                "适用于：用户询问今天日期、当前时间，或回答涉及「今天」「最新」"
+                "「今年以来」「近期」等相对时间概念的问题时，先调用本工具确认时间基准，"
+                "再进行后续查询或分析。本工具无需参数。"
+            )
+        )
+        def get_current_time() -> str:
+            """获取当前系统日期和时间（含星期）。
+
+            Returns:
+                当前时间的文本描述，格式如「2026-09-09 14:30:00 星期三」。
+            """
+            weekdays = ["星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日"]
+            now = datetime.now()
+            return now.strftime(f"%Y-%m-%d %H:%M:%S {weekdays[now.weekday()]}")
+
         tools: List = [
+            get_current_time,
             search_finance_info,
             search_brokerage_business,
             search_market_news,
@@ -249,6 +271,8 @@ class FundQAAssistant:
         ]
 
         # ---- 来源映射集中注册（一次性写入，后续 Agent 运行期只读）----
+        # 系统内置工具
+        cls._tool_source_map[get_current_time.name] = SOURCE_SYSTEM
         # 同花顺内置 MCP 聚合通道（4 个）
         for _t in (
             search_finance_info,
@@ -324,6 +348,7 @@ class FundQAAssistant:
         em_enabled = bool(os.getenv("EM_API_KEY", "").strip())
         comein_enabled = bool(os.getenv("COMEIN_MCP_KEY", "").strip())
         _base_tool_names = {
+            "get_current_time",
             "search_finance_info",
             "search_brokerage_business", "search_market_news", "search_general"
         }
@@ -364,7 +389,7 @@ class FundQAAssistant:
         # recursion_limit 兜底：避免 LLM 反复触发 tool_calls 导致循环（默认25，调到10提前止损）
         config = {
             "configurable": {"thread_id": tid},
-            "recursion_limit": 10,
+            "recursion_limit": 25,
         }
         try:
             state = agent.invoke(
@@ -441,18 +466,22 @@ class FundQAAssistant:
             "thread_id": tid,
         }
 
-    def process_query(self, query: str) -> str:
+    def process_query(self, query: str, thread_id: Optional[str] = None) -> str:
         """
         处理用户查询，返回最终回答文本（与 v2 一致）。
 
         :param query: 用户问题
+        :param thread_id: 会话线程 ID。传入后 LangGraph 的多轮记忆将按该
+                          线程隔离（前端"开始新对话"生成新的 thread_id 后，
+                          即不会残留上一段对话的记忆）；
+                          为 None 时回退到实例默认线程（单例场景下建议显式传入）。
         :return: 最终回答文本
         """
         if not query or not query.strip():
             return "请输入有效的问题。"
 
         try:
-            result = self.run(query, verbose=True)
+            result = self.run(query, thread_id=thread_id, verbose=True)
         except Exception as e:
             logger.exception("[v3 FundQAAssistant] 处理失败: %s", e)
             return f"抱歉，处理您的问题时出现错误：{e}"
