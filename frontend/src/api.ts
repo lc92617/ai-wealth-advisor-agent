@@ -491,3 +491,176 @@ export async function wealthAdvisorStream(
   if (threadId) params.set('thread_id', threadId)
   return consumeChatStream(`${API_BASE}/wealth-advisor/stream?${params}`, handlers || {}, apiKey, signal)
 }
+
+/* ========== 恐惧贪婪指数 API ========== */
+
+/** 5 因子得分（0-100） */
+export interface FearGreedFactors {
+  score_volume: number | null
+  score_erp: number | null
+  score_strength: number | null
+  score_safehaven: number | null
+  score_margin: number | null
+}
+
+/** 每日恐惧贪婪指数记录 */
+export interface FearGreedRecord {
+  trade_date: string
+  trade_date_cn?: string | null
+  fgi: number | null
+  label: string
+  emoji?: string
+  /** 5 因子得分（展开在顶层） */
+  score_volume?: number | null
+  score_erp?: number | null
+  score_strength?: number | null
+  score_safehaven?: number | null
+  score_margin?: number | null
+  /** 原始指标 */
+  erp?: number | null
+  margin_ratio_pct?: number | null
+  amount_yi?: number | null
+  amount_ma20_yi?: number | null
+  high_pct?: number | null
+  safehaven_pct?: number | null
+  close?: number | null
+  /** HTML/CSV 全文快照（仅 include_content=true 时返回） */
+  html_content?: string
+  csv_content?: string
+  created_at?: string
+  updated_at?: string
+  [key: string]: unknown
+}
+
+/** 生成接口返回 */
+export interface FearGreedGenerateResult {
+  trade_date: string
+  trade_date_cn?: string | null
+  fgi: number | null
+  label: string
+  emoji?: string
+  factors: FearGreedFactors
+  raw: Record<string, number | null>
+  history?: Record<string, unknown> | null
+  html_url: string
+  csv_url: string
+  saved: boolean
+}
+
+
+export interface PushWeworkParams {
+  trade_date?: string
+  touser?: string
+  toparty?: string
+  totag?: string
+  agent_id?: number
+  base_url?: string
+  markdown?: boolean
+}
+
+
+export interface PushWeworkResult {
+  ok: boolean
+  msgtype: string
+  trade_date: string
+  url: string
+  resp: Record<string, unknown>
+}
+
+
+/** 按交易日查询恐惧贪婪指数；includeContent=true 时一并返回 HTML/CSV 全文 */
+export async function getFearGreedByDate(
+  tradeDate: string,
+  apiKey?: string,
+  includeContent = false,
+): Promise<FearGreedRecord> {
+  const params = new URLSearchParams({ include_content: String(includeContent) })
+  const res = await fetchWithTimeout(
+    `${API_BASE}/fear-greed/${encodeURIComponent(tradeDate)}?${params}`,
+    { headers: getHeaders(apiKey) },
+  )
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: `HTTP ${res.status}` }))
+    throw new Error(err.detail || `HTTP ${res.status}`)
+  }
+  return res.json()
+}
+
+/** 获取最新交易日的恐惧贪婪指数 */
+export async function getLatestFearGreed(apiKey?: string): Promise<FearGreedRecord> {
+  const res = await fetchWithTimeout(`${API_BASE}/fear-greed/latest`, {
+    headers: getHeaders(apiKey),
+  })
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: `HTTP ${res.status}` }))
+    throw new Error(err.detail || `HTTP ${res.status}`)
+  }
+  return res.json()
+}
+
+/** 生成当日恐惧贪婪指数并入库（不落地本地文件） */
+export async function generateFearGreed(
+  apiKey?: string,
+  dataXlsx?: string,
+): Promise<FearGreedGenerateResult> {
+  const res = await fetchWithTimeout(
+    `${API_BASE}/fear-greed/generate`,
+    {
+      method: 'POST',
+      headers: getHeaders(apiKey),
+      body: JSON.stringify({ data_xlsx: dataXlsx || null }),
+    },
+    DEFAULT_TIMEOUT,
+  )
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: `HTTP ${res.status}` }))
+    throw new Error(err.detail || `HTTP ${res.status}`)
+  }
+  return res.json()
+}
+
+
+/** 上传 Wind 底稿 Excel，计算并生成当日恐惧贪婪指数并入库 */
+export async function uploadFearGreedExcel(
+  file: File,
+  apiKey?: string,
+): Promise<FearGreedGenerateResult> {
+  const form = new FormData()
+  form.append('file', file)
+  // FormData 不能手动设置 Content-Type，需保留浏览器自动生成的 multipart boundary
+  const headers: Record<string, string> = {}
+  const token = getAccessToken()
+  if (token) {
+    headers['Authorization'] = `Bearer ${token}`
+  } else if (apiKey) {
+    headers['X-API-Key'] = apiKey
+  }
+  const res = await fetchWithTimeout(
+    `${API_BASE}/fear-greed/upload-generate`,
+    { method: 'POST', headers, body: form },
+    DEFAULT_TIMEOUT,
+  )
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: `HTTP ${res.status}` }))
+    throw new Error(err.detail || `HTTP ${res.status}`)
+  }
+  return res.json()
+}
+
+
+/** push to wework */
+export async function pushFearGreedToWework(
+  params: PushWeworkParams,
+  apiKey?: string,
+): Promise<PushWeworkResult> {
+  const res = await fetchWithTimeout(
+    `${API_BASE}/fear-greed/push-wework`,
+    { method: 'POST', headers: getHeaders(apiKey), body: JSON.stringify(params) },
+    DEFAULT_TIMEOUT,
+  )
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: `HTTP ${res.status}` }))
+    throw new Error(err.detail || `HTTP ${res.status}`)
+  }
+  return res.json()
+}

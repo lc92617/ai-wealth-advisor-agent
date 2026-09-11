@@ -42,7 +42,11 @@ COPY "02-智能投研助手（深思熟虑）" "./02-智能投研助手（深思
 COPY "03-投顾AI助手（混合式）" "./03-投顾AI助手（混合式）"
 COPY "04-财富知识库（知识库）" "./04-财富知识库（知识库）"
 
+# 复制恐惧贪婪指数生成模块
+COPY fear_greed ./fear_greed
 
+# 复制企微图文消息封面模板（mpnews 封面 PNG）
+COPY template ./template
 
 # 创建日志目录
 RUN mkdir -p logs

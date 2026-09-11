@@ -7,6 +7,7 @@ const tabs: { key: TabType; label: string; icon: string }[] = [
   { key: 'wealth-kb', label: '财富智库', icon: '📚' },
   { key: 'research', label: '投研分析', icon: '🔬' },
   { key: 'wealth-advisor', label: '财富顾问', icon: '💎' },
+  { key: 'fear-greed', label: '恐贪指数', icon: '📈' },
 ]
 
 interface Props {

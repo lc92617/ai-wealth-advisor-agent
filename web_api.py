@@ -16,17 +16,25 @@ import json
 import asyncio
 import logging
 import time
+import tempfile
 import threading
 import uuid
 from typing import Optional, List, Tuple
 from datetime import datetime
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, HTTPException, Request, Security, Depends
+from fastapi import FastAPI, HTTPException, Request, Security, Depends, UploadFile, File
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import APIKeyHeader
 from pydantic import BaseModel, Field
 from logging.handlers import RotatingFileHandler
+
+# 推送功能依赖
+try:
+    from client.wework_client import get_wework_client, WeworkError  # noqa: E402
+except Exception:  # 缺 wework_client 时不让 web_api 起不来
+    get_wework_client = None  # type: ignore
+    WeworkError = Exception  # type: ignore
 
 # 将项目根目录和各子目录添加到模块搜索路径
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -48,7 +56,7 @@ from wealth_kb_langgraph import WealthKBAssistant as WealthKBAssistantV1
 
 # ========== 统一配置管理 ==========
 # Settings 类和 settings 单例从 settings.py 导入，与 main.py 共享同一套配置
-from settings import Settings, settings
+from settings import settings
 
 
 # ========== 数据存储（OceanBase，MySQL 兼容协议，替代原 SQLite/JSON DataStore） ==========
@@ -1001,7 +1009,427 @@ async def get_report_detail(report_id: int, api_key: str = Depends(verify_api_ke
     return report
 
 
-# ========== 兼容旧版API路径（重定向到v1） ==========
+# ========== 恐惧贪婪指数（方案B）端点 ==========
+
+from pathlib import Path
+from fastapi.responses import HTMLResponse, Response
+
+# 恐惧贪婪指数模块目录、内置 Wind 底稿（缺省数据源）与默认输出目录
+FEAR_GREED_DIR = os.path.join(BASE_DIR, "fear_greed")
+DEFAULT_FEAR_GREED_XLSX = os.path.join(
+    BASE_DIR, "恐贪指数-数据+skills+脚本", "恐慌贪婪指数计算数据底稿_修改增加指标.xlsx"
+)
+# 企微图文消息封面模板（固定使用该 PNG 作为 mpnews 封面）
+TEMPLATE_COVER_PNG = os.path.join(
+    BASE_DIR, "template", "紫蓝色几何渐变科技互联网微信公众号封面.png"
+)
+
+_fear_greed_module = None
+
+
+def _load_fear_greed_module():
+    """
+    懒加载恐惧贪婪指数生成模块。
+
+    该模块在导入时会重定向 sys.stdout（模块级副作用），因此这里先备份、
+    导入后立即恢复，避免影响服务端日志输出。
+
+    注意：模块用 io.TextIOWrapper(sys.stdout.buffer) 包裹了真实 stdout 的
+    buffer。若还原 sys.stdout 后直接丢弃该 wrapper，它被 GC 时会连带关闭
+    底层真实 stdout，导致后续 print 报 "I/O operation on closed file"。
+    因此这里先 detach() 切断其与底层 buffer 的所有权关系，再丢弃。
+    """
+    global _fear_greed_module
+    if _fear_greed_module is not None:
+        return _fear_greed_module
+    if FEAR_GREED_DIR not in sys.path:
+        sys.path.insert(0, FEAR_GREED_DIR)
+    saved_stdout = sys.stdout
+    try:
+        import fear_greed_index_b as fg  # noqa: E402
+    finally:
+        redirected = sys.stdout
+        sys.stdout = saved_stdout
+        if redirected is not saved_stdout:
+            try:
+                # 断开 wrapper 与底层 buffer 的绑定，避免其被回收时关闭真实 stdout
+                redirected.detach()
+            except Exception:
+                pass
+    _fear_greed_module = fg
+    return fg
+
+
+class FearGreedGenerateRequest(BaseModel):
+    """恐惧贪婪指数生成请求"""
+
+    data_xlsx: Optional[str] = Field(
+        default=None, description="Wind 底稿 Excel 路径；缺省使用项目内置底稿"
+    )
+
+
+async def _generate_and_save_fear_greed(data_xlsx: str) -> dict:
+    """生成恐惧贪婪指数（方案B）并入库，返回 API 响应体。供本地底稿与上传底稿端点共用。"""
+    try:
+        fg = _load_fear_greed_module()
+    except Exception as e:
+        logger.error("加载恐惧贪婪指数模块失败: %s", str(e))
+        raise HTTPException(status_code=500, detail=f"加载恐惧贪婪指数模块失败: {e}")
+
+    try:
+        result = await asyncio.wait_for(
+            # out_dir=None：不写本地文件，仅返回结构化结果（HTML/CSV 文本）用于入库
+            asyncio.to_thread(fg.generate_result, Path(data_xlsx), None),
+            timeout=settings.request_timeout,
+        )
+    except asyncio.TimeoutError:
+        logger.error("恐惧贪婪指数生成超时: %s", data_xlsx)
+        raise HTTPException(status_code=504, detail="恐惧贪婪指数生成超时，请稍后重试")
+    except Exception as e:
+        logger.error("恐惧贪婪指数生成失败: %s", str(e))
+        raise HTTPException(status_code=500, detail=f"恐惧贪婪指数生成失败: {e}")
+
+    record = {
+        "trade_date": result["trade_date"],
+        "fgi": result["fgi"],
+        "label": result["label"],
+        "emoji": result.get("emoji", ""),
+        **result["factors"],
+        **result["raw"],
+        "html_content": result["html"],
+        "csv_content": result["csv"],
+    }
+    saved = db.save_fear_greed_daily(record)
+    logger.info(
+        "恐惧贪婪指数已生成并入库: %s FGI=%.2f (%s)",
+        result["trade_date"], result["fgi"], result["label"],
+    )
+
+    return {
+        "trade_date": result["trade_date"],
+        "trade_date_cn": result.get("trade_date_cn"),
+        "fgi": result["fgi"],
+        "label": result["label"],
+        "emoji": result.get("emoji", ""),
+        "factors": result["factors"],
+        "raw": result["raw"],
+        "history": result.get("history"),
+        "html_url": f"/api/v1/fear-greed/{result['trade_date']}/html",
+        "csv_url": f"/api/v1/fear-greed/{result['trade_date']}/csv",
+        "saved": saved is not None,
+    }
+
+
+@app.post("/api/v1/fear-greed/generate", tags=["恐惧贪婪指数"])
+async def generate_fear_greed(
+    request: FearGreedGenerateRequest, api_key: str = Depends(verify_api_key)
+):
+    """
+    生成每日恐惧贪婪指数（方案B），并将 HTML/CSV 快照与 5 因子结果入库。
+
+    不落地本地文件，HTML/CSV 仅存放在数据库（fear_greed_daily 表）。
+    按交易日去重覆盖，重复调用同一天只会更新该日记录。
+    """
+    data_xlsx = request.data_xlsx or DEFAULT_FEAR_GREED_XLSX
+
+    if not os.path.isfile(data_xlsx):
+        raise HTTPException(status_code=400, detail=f"数据底稿不存在: {data_xlsx}")
+
+    return await _generate_and_save_fear_greed(data_xlsx)
+
+
+@app.post("/api/v1/fear-greed/upload-generate", tags=["恐惧贪婪指数"])
+async def upload_generate_fear_greed(
+    file: UploadFile = File(...), api_key: str = Depends(verify_api_key)
+):
+    """
+    上传 Wind 底稿 Excel（须包含 Sheet2），计算并生成当日恐惧贪婪指数并入库。
+
+    上传文件仅写入系统临时目录供计算读取，完成后立即删除，不在服务器保存。
+    结果与 /generate 一致：按交易日去重覆盖入库，HTML/CSV 仅存数据库。
+    """
+    filename = file.filename or ""
+    suffix = os.path.splitext(filename)[1].lower()
+    if suffix not in (".xlsx", ".xls"):
+        raise HTTPException(status_code=400, detail="仅支持 .xlsx / .xls 底稿文件")
+
+    tmp_fd, tmp_path = tempfile.mkstemp(suffix=suffix or ".xlsx")
+    os.close(tmp_fd)
+    try:
+        try:
+            with open(tmp_path, "wb") as f:
+                while True:
+                    chunk = await file.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    f.write(chunk)
+        finally:
+            await file.close()
+
+        if os.path.getsize(tmp_path) == 0:
+            raise HTTPException(status_code=400, detail="上传的文件为空")
+
+        return await _generate_and_save_fear_greed(tmp_path)
+    finally:
+        try:
+            os.remove(tmp_path)
+        except OSError:
+            pass
+
+
+@app.get("/api/v1/fear-greed/list", tags=["恐惧贪婪指数"])
+async def list_fear_greed(limit: int = 60, api_key: str = Depends(verify_api_key)):
+    """获取恐惧贪婪指数历史记录列表（按交易日倒序，不含 HTML/CSV 大字段）"""
+    return db.list_fear_greed_daily(limit=limit)
+
+
+@app.get("/api/v1/fear-greed/latest", tags=["恐惧贪婪指数"])
+async def latest_fear_greed(api_key: str = Depends(verify_api_key)):
+    """获取最新交易日的恐惧贪婪指数结果（不含 HTML/CSV 大字段）"""
+    record = db.get_latest_fear_greed_daily(include_content=False)
+    if record is None:
+        raise HTTPException(
+            status_code=404, detail="暂无恐惧贪婪指数数据，请先调用 /api/v1/fear-greed/generate"
+        )
+    return record
+
+
+def _normalize_trade_date(trade_date: str) -> str:
+    """将交易日统一为 YYYY-MM-DD；兼容 YYYYMMDD / YYYY/MM/DD 等常见写法。"""
+    raw = (trade_date or "").strip().replace("/", "").replace("-", "")
+    if len(raw) == 8 and raw.isdigit():
+        return f"{raw[:4]}-{raw[4:6]}-{raw[6:]}"
+    return (trade_date or "").strip()
+
+
+@app.get("/api/v1/fear-greed/{trade_date}", tags=["恐惧贪婪指数"])
+async def get_fear_greed(
+    trade_date: str,
+    include_content: bool = False,
+    api_key: str = Depends(verify_api_key),
+):
+    """
+    按交易日查询当日生成的恐惧贪婪指数。
+
+    - trade_date: 交易日，格式 YYYY-MM-DD（兼容 YYYYMMDD / YYYY/MM/DD）
+    - include_content: 为 true 时一并返回当日 HTML/CSV 全文快照（默认 false）
+
+    返回该日的 FGI 数值、情绪标签、5 因子得分、原始指标与历史对比。
+    """
+    normalized = _normalize_trade_date(trade_date)
+    record = db.get_fear_greed_daily(normalized, include_content=include_content)
+    if record is None:
+        raise HTTPException(status_code=404, detail=f"{trade_date} 无恐惧贪婪指数数据")
+    return record
+
+
+@app.get("/api/v1/fear-greed/{trade_date}/html", tags=["恐惧贪婪指数"])
+async def get_fear_greed_html(trade_date: str, api_key: str = Depends(verify_api_key)):
+    """获取指定交易日的恐惧贪婪指数 HTML 报告"""
+    record = db.get_fear_greed_daily(trade_date, include_content=True)
+    if record is None or not record.get("html_content"):
+        raise HTTPException(status_code=404, detail=f"{trade_date} 无恐惧贪婪指数 HTML")
+    return HTMLResponse(content=record["html_content"])
+
+
+@app.get("/api/v1/fear-greed/{trade_date}/csv", tags=["恐惧贪婪指数"])
+async def get_fear_greed_csv(trade_date: str, api_key: str = Depends(verify_api_key)):
+    """下载指定交易日的恐惧贪婪指数 CSV（UTF-8 BOM，便于 Excel 打开）"""
+    record = db.get_fear_greed_daily(trade_date, include_content=True)
+    if record is None or not record.get("csv_content"):
+        raise HTTPException(status_code=404, detail=f"{trade_date} 无恐惧贪婪指数 CSV")
+    return Response(
+        content=record["csv_content"].encode("utf-8-sig"),
+        media_type="text/csv",
+        headers={
+            "Content-Disposition": f'attachment; filename="fear_greed_index_b_{trade_date}.csv"'
+        },
+    )
+
+
+# ========== 恐惧贪婪指数 - 独立可访问的报告页面（用于企微等第三方链接） ==========
+
+def _verify_fear_greed_public_token(token: Optional[str] = None) -> None:
+    """
+    校验公开报告页面的共享令牌。未配置 FEAR_GREED_PUBLIC_TOKEN 时直接放行；
+    配置后必须以 ?t=<token> 方式提供匹配令牌，否则 403。
+    """
+    expected = os.getenv("FEAR_GREED_PUBLIC_TOKEN", "").strip()
+    if not expected:
+        return
+    if (token or "").strip() != expected:
+        raise HTTPException(status_code=403, detail="链接已失效或令牌错误")
+
+
+@app.get("/fear-greed/report/latest", tags=["恐惧贪婪指数-公开页面"], include_in_schema=False)
+async def fear_greed_public_report_latest(t: Optional[str] = None):
+    """
+    最新交易日的恐惧贪婪指数独立报告页（HTML，无鉴权）；
+    供企业微信等第三方链接直接打开。设了 FEAR_GREED_PUBLIC_TOKEN 时需要 ?t=<token>。
+    """
+    _verify_fear_greed_public_token(t)
+    record = db.get_latest_fear_greed_daily(include_content=True)
+    if record is None or not record.get("html_content"):
+        raise HTTPException(status_code=404, detail="暂无恐惧贪婪指数报告，请先调用 /api/v1/fear-greed/generate")
+    return HTMLResponse(content=record["html_content"])
+
+
+@app.get("/fear-greed/report/{trade_date}", tags=["恐惧贪婪指数-公开页面"], include_in_schema=False)
+async def fear_greed_public_report(trade_date: str, t: Optional[str] = None):
+    """
+    指定交易日的恐惧贪婪指数独立报告页（HTML，无鉴权）；
+    供企业微信等第三方链接直接打开。设了 FEAR_GREED_PUBLIC_TOKEN 时需要 ?t=<token>。
+    """
+    _verify_fear_greed_public_token(t)
+    normalized = _normalize_trade_date(trade_date)
+    record = db.get_fear_greed_daily(normalized, include_content=True)
+    if record is None or not record.get("html_content"):
+        raise HTTPException(status_code=404, detail=f"{normalized} 无恐惧贪婪指数报告")
+    return HTMLResponse(content=record["html_content"])
+
+
+class FearGreedPushWeworkRequest(BaseModel):
+    trade_date: Optional[str] = None
+    touser: Optional[str] = None
+    toparty: Optional[str] = None
+    totag: Optional[str] = None
+    agent_id: Optional[int] = None
+    base_url: Optional[str] = None
+    markdown: bool = False
+
+
+@app.post("/api/v1/fear-greed/push-wework", tags=["恐慌指数发送企微"])
+async def push_fear_greed_to_wework(
+    request: FearGreedPushWeworkRequest,
+    api_key: str = Depends(verify_api_key),
+):
+    try:
+        return _push_fear_greed_impl(request)
+    except WeworkError as e:
+        raise HTTPException(status_code=500, detail=f"wework: {e.errcode} {e.errmsg}")
+
+
+def _push_fear_greed_impl(req):
+    if get_wework_client is None:
+        raise HTTPException(status_code=503, detail="wework_client unavailable")
+    client = get_wework_client()
+    if not client.configured:
+        raise HTTPException(status_code=503, detail="wework not configured")
+    td = (req.trade_date or "").strip() or None
+    rec = db.get_fear_greed_daily(_normalize_trade_date(td)) if td else db.get_latest_fear_greed_daily()
+    if rec is None:
+        raise HTTPException(status_code=404, detail="no fear-greed data")
+    final_date = rec["trade_date"]
+    base_url = (req.base_url or os.getenv("FEAR_GREED_PUBLIC_BASE_URL") or "").rstrip("/")
+    if not base_url:
+        raise HTTPException(status_code=400, detail="missing base_url")
+    token = os.getenv("FEAR_GREED_PUBLIC_TOKEN", "").strip()
+    url = f"{base_url}/fear-greed/report/{final_date}"
+    if token:
+        url = f"{url}?t={token}"
+    return _send(req, client, final_date, url, rec)
+
+
+# 封面 thumb_media_id 进程内缓存（企微临时素材有效期 3 天，这里缓存 1 天）
+_cover_media_id = ""
+_cover_media_id_at = 0.0
+_COVER_MEDIA_TTL = 24 * 3600
+
+
+def _find_template_cover() -> str:
+    """返回写死的封面 PNG 路径，文件缺失时报错。"""
+    if not os.path.exists(TEMPLATE_COVER_PNG):
+        raise HTTPException(
+            status_code=500,
+            detail=f"封面图不存在：{TEMPLATE_COVER_PNG}",
+        )
+    return TEMPLATE_COVER_PNG
+
+
+def _get_cover_media_id(client) -> str:
+    """上传 template 封面 PNG 获取 thumb_media_id（带缓存，失效自动重传）。"""
+    global _cover_media_id, _cover_media_id_at
+    if _cover_media_id and time.time() - _cover_media_id_at < _COVER_MEDIA_TTL:
+        return _cover_media_id
+    media_id = client.upload_media(_find_template_cover(), "image")
+    _cover_media_id, _cover_media_id_at = media_id, time.time()
+    return media_id
+
+
+# 5 因子展示配置（与 Dashboard 顺序一致）
+_FGI_FACTORS = [
+    ("score_volume", "成交量"),
+    ("score_erp", "ERP股债性价比"),
+    ("score_strength", "股价强度"),
+    ("score_safehaven", "避险需求"),
+    ("score_margin", "融资买入占比"),
+]
+
+
+def _build_mpnews_article(rec, final_date, url, thumb_media_id) -> dict:
+    """构造 mpnews 图文 article：封面为 template PNG，正文含 FGI 摘要与报告链接。"""
+    fgi = rec.get("fgi")
+    label = rec.get("label", "")
+    emoji = rec.get("emoji", "")
+    try:
+        fgi_text = f"{float(fgi):.1f}"
+    except (TypeError, ValueError):
+        fgi_text = "--"
+    rows = []
+    for key, name in _FGI_FACTORS:
+        try:
+            v_text = f"{float(rec.get(key)):.0f} 分"
+        except (TypeError, ValueError):
+            v_text = "--"
+        rows.append(f'<li style="margin:2px 0;">{name}：{v_text}</li>')
+    content = (
+        '<div style="text-align:center;padding:20px 10px;">'
+        f'<p style="font-size:20px;font-weight:bold;color:#4a6cf7;">A股恐惧贪婪指数 · {final_date}</p>'
+        f'<p style="font-size:16px;color:#666;">FGI = <b style="color:#c0392b;">{fgi_text}</b>（{emoji}{label}）</p>'
+        '<hr style="border:none;border-top:1px solid #e8e6ff;margin:12px 0;"/>'
+        '<p style="font-size:14px;color:#333;text-align:left;"><b>五大指标得分（0-100）</b></p>'
+        f'<ul style="font-size:13px;color:#555;text-align:left;padding-left:20px;">{"".join(rows)}</ul>'
+        f'<p style="margin:16px 0;"><a href="{url}" style="font-size:15px;color:#4a6cf7;">👉 查看完整报告（近一年走势 + 历史对比）</a></p>'
+        '<p style="font-size:12px;color:#999;text-align:center;">基于Wind数据 · 5大市场情绪指标 · 等权平均</p>'
+        '<p style="font-size:12px;color:#c0392b;text-align:center;"><em>风险提示：本指数仅供参考，不构成投资建议</em></p>'
+        '</div>'
+    )
+    return {
+        "title": f"A股恐惧贪婪指数 · {final_date}",
+        "thumb_media_id": thumb_media_id,
+        "author": "西部证券慧投",
+        "content_source_url": url,
+        "content": content,
+        "digest": f"FGI {fgi_text} {emoji}{label} | A股市场情绪一览",
+    }
+
+
+def _send(req, client, final_date, url, rec):
+    fgi = rec.get("fgi")
+    label = rec.get("label", "")
+    emoji = rec.get("emoji", "")
+    if req.markdown:
+        md = (
+            f"### \U0001f4c8 A\u80a1 FGI  {final_date}\n"
+            f"> **{fgi if fgi is not None else '--'}**  {emoji} {label}\n"
+            f"[report]({url})"
+        )
+        resp = client.send(
+            "markdown", agent_id=req.agent_id,
+            touser=req.touser or "", toparty=req.toparty or "", totag=req.totag or "",
+            content=md,
+        )
+        return {"ok": True, "msgtype": "markdown", "trade_date": final_date, "url": url, "resp": resp}
+    # 默认：mpnews 图文消息，封面使用 template 目录下的 PNG
+    thumb_media_id = _get_cover_media_id(client)
+    article = _build_mpnews_article(rec, final_date, url, thumb_media_id)
+    resp = client.send(
+        "mpnews", agent_id=req.agent_id,
+        touser=req.touser or "", toparty=req.toparty or "", totag=req.totag or "",
+        articles=[article],
+    )
+    return {"ok": True, "msgtype": "mpnews", "trade_date": final_date, "url": url, "resp": resp}
+
 
 @app.post("/api/fund-qa", response_model=FundQAResponse, tags=["私募基金问答（兼容）"], deprecated=True)
 async def fund_qa_legacy(request: FundQARequest, api_key: str = Depends(verify_api_key)):

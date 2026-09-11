@@ -228,6 +228,32 @@ _SCHEMA_STATEMENTS: List[str] = [
         KEY idx_report_topic (topic(191))
     ) DEFAULT CHARSET=utf8mb4
     """,
+    # 恐惧贪婪指数每日结果表（方案B：5因子得分 + 原始指标 + HTML/CSV 快照）
+    """
+    CREATE TABLE IF NOT EXISTS fear_greed_daily (
+        trade_date DATE NOT NULL,
+        fgi DECIMAL(6,2) NOT NULL,
+        label VARCHAR(16) NOT NULL DEFAULT '',
+        emoji VARCHAR(16) NOT NULL DEFAULT '',
+        score_volume DECIMAL(6,2) NULL,
+        score_erp DECIMAL(6,2) NULL,
+        score_strength DECIMAL(6,2) NULL,
+        score_safehaven DECIMAL(6,2) NULL,
+        score_margin DECIMAL(6,2) NULL,
+        erp DECIMAL(10,4) NULL,
+        margin_ratio_pct DECIMAL(10,4) NULL,
+        amount_yi DECIMAL(16,2) NULL,
+        amount_ma20_yi DECIMAL(16,2) NULL,
+        high_pct DECIMAL(10,4) NULL,
+        safehaven_pct DECIMAL(10,4) NULL,
+        close DECIMAL(12,4) NULL,
+        html_content LONGTEXT NULL,
+        csv_content LONGTEXT NULL,
+        created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        PRIMARY KEY (trade_date)
+    ) DEFAULT CHARSET=utf8mb4
+    """,
 ]
 
 
@@ -649,6 +675,102 @@ def update_user(user_id: int, **kwargs) -> bool:
     try:
         _execute(conn, f"UPDATE users SET {set_clause}, updated_at=NOW() WHERE id=%s", tuple(values))
         return True
+    finally:
+        release_connection(conn)
+
+
+# ========== 恐惧贪婪指数每日结果 ==========
+
+# 列表/详情默认查询列（不含 HTML/CSV 大字段）
+_FGI_COLUMNS = (
+    "trade_date, fgi, label, emoji, "
+    "score_volume, score_erp, score_strength, score_safehaven, score_margin, "
+    "erp, margin_ratio_pct, amount_yi, amount_ma20_yi, high_pct, safehaven_pct, close, "
+    "created_at, updated_at"
+)
+
+# 按交易日去重覆盖（存在则更新），保证每日仅保留一份最新结果
+_FGI_UPSERT_SQL = (
+    "INSERT INTO fear_greed_daily (trade_date, fgi, label, emoji, "
+    "score_volume, score_erp, score_strength, score_safehaven, score_margin, "
+    "erp, margin_ratio_pct, amount_yi, amount_ma20_yi, high_pct, safehaven_pct, close, "
+    "html_content, csv_content) "
+    "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) "
+    "ON DUPLICATE KEY UPDATE "
+    "fgi=VALUES(fgi), label=VALUES(label), emoji=VALUES(emoji), "
+    "score_volume=VALUES(score_volume), score_erp=VALUES(score_erp), "
+    "score_strength=VALUES(score_strength), score_safehaven=VALUES(score_safehaven), "
+    "score_margin=VALUES(score_margin), erp=VALUES(erp), "
+    "margin_ratio_pct=VALUES(margin_ratio_pct), amount_yi=VALUES(amount_yi), "
+    "amount_ma20_yi=VALUES(amount_ma20_yi), high_pct=VALUES(high_pct), "
+    "safehaven_pct=VALUES(safehaven_pct), close=VALUES(close), "
+    "html_content=VALUES(html_content), csv_content=VALUES(csv_content), "
+    "updated_at=NOW()"
+)
+
+
+def save_fear_greed_daily(record: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """
+    保存（或按 trade_date 覆盖）某日的恐惧贪婪指数结果。
+
+    :param record: 需包含 trade_date / fgi，可选 label/emoji/5因子得分/原始指标/html_content/csv_content
+    :return: 入库后的记录（不含 HTML/CSV 大字段）
+    """
+    conn = _acquire()
+    try:
+        _execute(conn, _FGI_UPSERT_SQL, (
+            record["trade_date"], record["fgi"], record.get("label", ""), record.get("emoji", ""),
+            record.get("score_volume"), record.get("score_erp"), record.get("score_strength"),
+            record.get("score_safehaven"), record.get("score_margin"),
+            record.get("erp"), record.get("margin_ratio_pct"), record.get("amount_yi"),
+            record.get("amount_ma20_yi"), record.get("high_pct"), record.get("safehaven_pct"),
+            record.get("close"), record.get("html_content"), record.get("csv_content"),
+        ))
+        return _fetch_one(
+            conn,
+            f"SELECT {_FGI_COLUMNS} FROM fear_greed_daily WHERE trade_date=%s",
+            (record["trade_date"],),
+        )
+    finally:
+        release_connection(conn)
+
+
+def get_fear_greed_daily(trade_date: str, include_content: bool = False) -> Optional[Dict[str, Any]]:
+    """按交易日获取恐惧贪婪指数结果；include_content=True 时附带 HTML/CSV 快照"""
+    conn = _acquire()
+    try:
+        cols = _FGI_COLUMNS + (", html_content, csv_content" if include_content else "")
+        return _fetch_one(
+            conn,
+            f"SELECT {cols} FROM fear_greed_daily WHERE trade_date=%s",
+            (trade_date,),
+        )
+    finally:
+        release_connection(conn)
+
+
+def get_latest_fear_greed_daily(include_content: bool = False) -> Optional[Dict[str, Any]]:
+    """获取最新交易日的恐惧贪婪指数结果；include_content=True 时附带 HTML/CSV 快照"""
+    conn = _acquire()
+    try:
+        cols = _FGI_COLUMNS + (", html_content, csv_content" if include_content else "")
+        return _fetch_one(
+            conn,
+            f"SELECT {cols} FROM fear_greed_daily ORDER BY trade_date DESC LIMIT 1",
+        )
+    finally:
+        release_connection(conn)
+
+
+def list_fear_greed_daily(limit: int = 60) -> List[Dict[str, Any]]:
+    """获取恐惧贪婪指数历史记录列表（按交易日倒序，不含 HTML/CSV 大字段）"""
+    conn = _acquire()
+    try:
+        return _fetch_all(
+            conn,
+            f"SELECT {_FGI_COLUMNS} FROM fear_greed_daily ORDER BY trade_date DESC LIMIT %s",
+            (limit,),
+        )
     finally:
         release_connection(conn)
 

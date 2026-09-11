@@ -9,6 +9,12 @@ export default defineConfig({
   server: {
     port: 5173,
     proxy: {
+      // 独立报告页：代理到后端，避免被 SPA 路由吞掉（与 nginx 生产配置对应）
+      '/wealth-advisor/fear-greed/report': {
+        target: 'http://localhost:8002',
+        changeOrigin: true,
+        rewrite: (path) => path.replace(/^\/wealth-advisor/, ''),
+      },
       '/wealth-advisor/api': {
         target: 'http://localhost:8002',
         changeOrigin: true,

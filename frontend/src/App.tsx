@@ -2,6 +2,7 @@ import { useCallback, useRef, useState, useMemo, useEffect } from 'react'
 import Header from './components/Header'
 import ChatArea from './components/ChatArea'
 import InputArea from './components/InputArea'
+import FearGreedPage from './components/FearGreedPage'
 import ToastContainer from './components/Toast'
 import SettingsPanel from './components/SettingsPanel'
 import LoginPanel from './components/LoginPanel'
@@ -281,24 +282,30 @@ export default function App() {
         onOpenLogin={() => setLoginOpen(true)}
         onOpenHistory={() => setHistoryOpen(true)}
       />
-      <ChatArea
-        researchIndustry={researchIndustry}
-        researchHorizon={researchHorizon}
-        onIndustryChange={setResearchIndustry}
-        onHorizonChange={setResearchHorizon}
-        onRegenerate={handleRegenerate}
-        onSendPrompt={handleSend}
-        typewriterText={typewriter.text}
-        typewriterActive={typewriter.active}
-      />
-      <InputArea
-        onSend={handleSend}
-        onStop={handleStop}
-        researchIndustry={researchIndustry}
-        researchHorizon={researchHorizon}
-        onIndustryChange={setResearchIndustry}
-        onHorizonChange={setResearchHorizon}
-      />
+      {activeTab === 'fear-greed' ? (
+        <FearGreedPage />
+      ) : (
+        <>
+          <ChatArea
+            researchIndustry={researchIndustry}
+            researchHorizon={researchHorizon}
+            onIndustryChange={setResearchIndustry}
+            onHorizonChange={setResearchHorizon}
+            onRegenerate={handleRegenerate}
+            onSendPrompt={handleSend}
+            typewriterText={typewriter.text}
+            typewriterActive={typewriter.active}
+          />
+          <InputArea
+            onSend={handleSend}
+            onStop={handleStop}
+            researchIndustry={researchIndustry}
+            researchHorizon={researchHorizon}
+            onIndustryChange={setResearchIndustry}
+            onHorizonChange={setResearchHorizon}
+          />
+        </>
+      )}
       <ConversationHistory
         isOpen={historyOpen}
         onClose={() => setHistoryOpen(false)}
