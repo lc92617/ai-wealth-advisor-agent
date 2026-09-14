@@ -1019,7 +1019,7 @@ FEAR_GREED_DIR = os.path.join(BASE_DIR, "fear_greed")
 DEFAULT_FEAR_GREED_XLSX = os.path.join(
     BASE_DIR, "恐贪指数-数据+skills+脚本", "恐慌贪婪指数计算数据底稿_修改增加指标.xlsx"
 )
-# 企微图文消息封面模板（固定使用该 PNG 作为 mpnews 封面）
+# 企微图文消息封面模板（固定使用该 PNG 作为 news 封面）
 TEMPLATE_COVER_PNG = os.path.join(
     BASE_DIR, "template", "紫蓝色几何渐变科技互联网微信公众号封面.png"
 )
@@ -1330,9 +1330,9 @@ def _push_fear_greed_impl(req):
     return _send(req, client, final_date, url, rec)
 
 
-# 封面 thumb_media_id 进程内缓存（企微临时素材有效期 3 天，这里缓存 1 天）
-_cover_media_id = ""
-_cover_media_id_at = 0.0
+# 封面图片 URL 进程内缓存（uploadimg 返回的 URL 长期有效，这里缓存 1 天）
+_cover_picurl = ""
+_cover_picurl_at = 0.0
 _COVER_MEDIA_TTL = 24 * 3600
 
 
@@ -1346,14 +1346,14 @@ def _find_template_cover() -> str:
     return TEMPLATE_COVER_PNG
 
 
-def _get_cover_media_id(client) -> str:
-    """上传 template 封面 PNG 获取 thumb_media_id（带缓存，失效自动重传）。"""
-    global _cover_media_id, _cover_media_id_at
-    if _cover_media_id and time.time() - _cover_media_id_at < _COVER_MEDIA_TTL:
-        return _cover_media_id
-    media_id = client.upload_media(_find_template_cover(), "image")
-    _cover_media_id, _cover_media_id_at = media_id, time.time()
-    return media_id
+def _get_cover_picurl(client) -> str:
+    """上传 template 封面 PNG 获取图片 URL（带缓存，失效自动重传）。"""
+    global _cover_picurl, _cover_picurl_at
+    if _cover_picurl and time.time() - _cover_picurl_at < _COVER_MEDIA_TTL:
+        return _cover_picurl
+    picurl = client.upload_img(_find_template_cover())
+    _cover_picurl, _cover_picurl_at = picurl, time.time()
+    return picurl
 
 
 # 5 因子展示配置（与 Dashboard 顺序一致）
@@ -1366,8 +1366,8 @@ _FGI_FACTORS = [
 ]
 
 
-def _build_mpnews_article(rec, final_date, url, thumb_media_id) -> dict:
-    """构造 mpnews 图文 article：封面为 template PNG，正文含 FGI 摘要与报告链接。"""
+def _build_news_article(rec, final_date, url, picurl) -> dict:
+    """构造 news 图文 article：封面为 template PNG，报告链接放在 url 字段（点击标题跳转）。"""
     fgi = rec.get("fgi")
     label = rec.get("label", "")
     emoji = rec.get("emoji", "")
@@ -1375,32 +1375,19 @@ def _build_mpnews_article(rec, final_date, url, thumb_media_id) -> dict:
         fgi_text = f"{float(fgi):.1f}"
     except (TypeError, ValueError):
         fgi_text = "--"
-    rows = []
+    parts = []
     for key, name in _FGI_FACTORS:
         try:
-            v_text = f"{float(rec.get(key)):.0f} 分"
+            v_text = f"{float(rec.get(key)):.0f}"
         except (TypeError, ValueError):
             v_text = "--"
-        rows.append(f'<li style="margin:2px 0;">{name}：{v_text}</li>')
-    content = (
-        '<div style="text-align:center;padding:20px 10px;">'
-        f'<p style="font-size:20px;font-weight:bold;color:#4a6cf7;">A股恐惧贪婪指数 · {final_date}</p>'
-        f'<p style="font-size:16px;color:#666;">FGI = <b style="color:#c0392b;">{fgi_text}</b>（{emoji}{label}）</p>'
-        '<hr style="border:none;border-top:1px solid #e8e6ff;margin:12px 0;"/>'
-        '<p style="font-size:14px;color:#333;text-align:left;"><b>五大指标得分（0-100）</b></p>'
-        f'<ul style="font-size:13px;color:#555;text-align:left;padding-left:20px;">{"".join(rows)}</ul>'
-        f'<p style="margin:16px 0;"><a href="{url}" style="font-size:15px;color:#4a6cf7;">👉 查看完整报告（近一年走势 + 历史对比）</a></p>'
-        '<p style="font-size:12px;color:#999;text-align:center;">基于Wind数据 · 5大市场情绪指标 · 等权平均</p>'
-        '<p style="font-size:12px;color:#c0392b;text-align:center;"><em>风险提示：本指数仅供参考，不构成投资建议</em></p>'
-        '</div>'
-    )
+        parts.append(f"{name}{v_text}")
+    description = f"FGI {fgi_text} {emoji}{label} | " + " ".join(parts)
     return {
         "title": f"A股恐惧贪婪指数 · {final_date}",
-        "thumb_media_id": thumb_media_id,
-        "author": "西部证券慧投",
-        "content_source_url": url,
-        "content": content,
-        "digest": f"FGI {fgi_text} {emoji}{label} | A股市场情绪一览",
+        "description": description,
+        "url": url,
+        "picurl": picurl,
     }
 
 
@@ -1420,15 +1407,15 @@ def _send(req, client, final_date, url, rec):
             content=md,
         )
         return {"ok": True, "msgtype": "markdown", "trade_date": final_date, "url": url, "resp": resp}
-    # 默认：mpnews 图文消息，封面使用 template 目录下的 PNG
-    thumb_media_id = _get_cover_media_id(client)
-    article = _build_mpnews_article(rec, final_date, url, thumb_media_id)
+    # 默认：news 图文消息，封面使用 template 目录下的 PNG，点击跳转报告链接
+    picurl = _get_cover_picurl(client)
+    article = _build_news_article(rec, final_date, url, picurl)
     resp = client.send(
-        "mpnews", agent_id=req.agent_id,
+        "news", agent_id=req.agent_id,
         touser=req.touser or "", toparty=req.toparty or "", totag=req.totag or "",
         articles=[article],
     )
-    return {"ok": True, "msgtype": "mpnews", "trade_date": final_date, "url": url, "resp": resp}
+    return {"ok": True, "msgtype": "news", "trade_date": final_date, "url": url, "resp": resp}
 
 
 @app.post("/api/fund-qa", response_model=FundQAResponse, tags=["私募基金问答（兼容）"], deprecated=True)
