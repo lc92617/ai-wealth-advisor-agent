@@ -3,6 +3,7 @@ import { Copy, Check, Download, RotateCcw, ThumbsUp, ThumbsDown } from 'lucide-r
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import { useChatStore, type Message } from '../store'
+import ToolCallCard from './ToolCallCard'
 
 interface Props {
   message: Message
@@ -68,9 +69,19 @@ export default function MessageBubble({ message, onRegenerate, showRegenerate }:
           {isUser ? (
             message.content
           ) : (
-            <ReactMarkdown remarkPlugins={[remarkGfm]}>
-              {message.content}
-            </ReactMarkdown>
+            <>
+              {/* 智能体工具调用卡片（按调用顺序展示） */}
+              {message.toolCalls && message.toolCalls.length > 0 && (
+                <div className="mb-3 space-y-1.5">
+                  {message.toolCalls.map((tc) => (
+                    <ToolCallCard key={tc.id} tool={tc} />
+                  ))}
+                </div>
+              )}
+              <ReactMarkdown remarkPlugins={[remarkGfm]}>
+                {message.content}
+              </ReactMarkdown>
+            </>
           )}
           {/* 生成时间戳 */}
           {!isUser && (

@@ -851,6 +851,58 @@ async def wealth_kb(request: WealthKBRequest, api_key: str = Depends(verify_api_
         raise HTTPException(status_code=500, detail=f"处理查询时出错: {str(e)}")
 
 
+# ========== 金融数据聚合端点（通用Agent finance_data 工具后端） ==========
+
+from mcp_client import McpClient as _McpClient
+
+# 模块级单例：初始化仅读取配置（轻量）；MCP 不可用时各查询快速返回 None
+_finance_mcp = _McpClient(result_max_len=4000)
+
+
+class FinanceDataRequest(BaseModel):
+    """金融数据查询请求"""
+    query: str = Field(..., description="数据查询请求，如“上证指数最新行情”", min_length=1, max_length=500)
+
+
+class FinanceDataResponse(BaseModel):
+    """金融数据查询响应"""
+    query: str = Field(..., description="原始查询")
+    available: bool = Field(..., description="金融数据服务（MCP）是否可用")
+    result: Optional[str] = Field(None, description="聚合结果文本，无结果时为空")
+    message: Optional[str] = Field(None, description="不可用/无结果时的提示说明")
+
+
+@app.post("/api/v1/finance-data", response_model=FinanceDataResponse, tags=["金融数据"])
+async def finance_data(request: FinanceDataRequest, api_key: str = Depends(verify_api_key)):
+    """
+    金融数据聚合查询接口（通用Agent 的 finance_data 工具后端）
+    基于关键词路由：行情/财务/宏观等 → 金融数据流；资讯类 → 个股资讯流；
+    券商业务 → 业务规则流；无命中 → 通用搜索兜底
+    """
+    if not _finance_mcp.available:
+        return FinanceDataResponse(
+            query=request.query,
+            available=False,
+            result=None,
+            message="金融数据服务未配置（MCP 认证信息缺失），请基于已有知识回答或建议用户稍后再试",
+        )
+    try:
+        # McpClient 为同步 requests 调用，放线程池避免阻塞事件循环
+        result = await asyncio.to_thread(_finance_mcp.auto_search, request.query)
+    except Exception as e:
+        logger.error("金融数据查询异常: %s", str(e))
+        raise HTTPException(status_code=500, detail=f"金融数据查询出错: {str(e)}")
+
+    if not result:
+        return FinanceDataResponse(
+            query=request.query,
+            available=True,
+            result=None,
+            message="未查询到相关数据（关键词未命中或数据源无结果），请尝试更具体的查询（如包含股票/指数名称、指标名称）",
+        )
+    return FinanceDataResponse(query=request.query, available=True, result=result, message=None)
+
+
 @app.get("/api/v1/wealth-kb/stream", tags=["财富知识库问答（流式）"])
 async def wealth_kb_stream(
     query: str,
@@ -1305,6 +1357,9 @@ async def push_fear_greed_to_wework(
 ):
     try:
         return _push_fear_greed_impl(request)
+    except HTTPException:
+        # WeworkError 导入失败时会回退为 Exception，此处必须先放行 HTTPException
+        raise
     except WeworkError as e:
         raise HTTPException(status_code=500, detail=f"wework: {e.errcode} {e.errmsg}")
 

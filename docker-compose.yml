@@ -54,4 +54,36 @@ services:
     depends_on:
       backend:
         condition: service_healthy
+      agent-server:
+        condition: service_healthy
     restart: unless-stopped
+
+  # ========== 通用 Agent 服务（pi SDK + Node.js 22） ==========
+  # LangGraph 子系统（基金问答/投研/财富顾问/知识库）经由此服务以工具形式暴露给 LLM
+  agent-server:
+    build:
+      context: ./agent-server
+      dockerfile: Dockerfile
+    container_name: wealth-advisor-agent-server
+    ports:
+      - "8003:8003"
+    environment:
+      - TZ=Asia/Shanghai
+      # 容器网络内经 compose DNS 访问后端；host 网络部署时改为 http://127.0.0.1:8002
+      - BACKEND_URL=${AGENT_BACKEND_URL:-http://backend:8002}
+      - LLM_API_KEY=${LLM_API_KEY:-${DASHSCOPE_API_KEY:-}}
+      - LLM_BASE_URL=${LLM_BASE_URL:-https://dashscope.aliyuncs.com/compatible-mode/v1}
+      - LLM_MODEL_NAME=${LLM_MODEL_NAME:-Qwen-Turbo-2025-04-28}
+      - LLM_TEMPERATURE=${LLM_TEMPERATURE:-0.3}
+      - SESSION_MAX_COUNT=${SESSION_MAX_COUNT:-50}
+      - SESSION_IDLE_TIMEOUT_MS=${SESSION_IDLE_TIMEOUT_MS:-1800000}
+      - CORS_ORIGINS=${CORS_ORIGINS:-http://localhost:5173,http://localhost:3000,http://localhost/wealth-advisor}
+    depends_on:
+      backend:
+        condition: service_healthy
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://localhost:8003/api/agent/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 15s
+      retries: 3

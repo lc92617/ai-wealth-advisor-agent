@@ -75,6 +75,23 @@ body {
   background: #a0a8b8;
 }
 
+/* ========== 滑动Tab导航 ========== */
+
+/* 隐藏滚动条但保留滑动能力 */
+.tab-scroll {
+  scrollbar-width: none; /* Firefox */
+  -ms-overflow-style: none; /* IE/Edge */
+  scroll-behavior: smooth;
+  /* 两侧渐隐提示可滑动区域 */
+  -webkit-mask-image: linear-gradient(to right, transparent, black 16px, black calc(100% - 16px), transparent);
+  mask-image: linear-gradient(to right, transparent, black 16px, black calc(100% - 16px), transparent);
+}
+.tab-scroll::-webkit-scrollbar {
+  display: none; /* Chrome/Safari */
+}
+
+/* 暗色模式下渐隐遮罩同样生效（mask 与背景无关，无需额外处理） */
+
 /* ========== 磨砂玻璃效果 ========== */
 
 .glass {

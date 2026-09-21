@@ -114,6 +114,84 @@
 
 ---
 
+## 通用Agent（pi 运行时）
+
+基于 [pi](https://github.com/earendil-works/pi) SDK（`@earendil-works/pi-coding-agent`）构建的通用智能体服务：LLM 自主决策调用工具，将上述各子系统与金融数据能力聚合为一个通用对话入口。前端"智能体"Tab 即此服务。
+
+### 架构
+
+```
+浏览器（React 智能体Tab）
+   │  POST /api/agent/chat（SSE）
+   ▼
+agent-server（Node.js :8003，Express + pi SDK）
+   │  会话管理（LRU + 空闲回收）· JWT 转发校验 · SSE 事件转发
+   │  工具调用（HTTP + 认证透传）
+   ▼
+FastAPI 后端（:8002）
+   ├── /api/v1/fund-qa          私募基金问答
+   ├── /api/v1/research         投研分析（五阶段）
+   ├── /api/v1/wealth-advisor   财富顾问（混合路由）
+   ├── /api/v1/wealth-kb        财富知识库
+   └── /api/v1/finance-data     金融数据聚合（MCP 关键词路由，本系统新增）
+```
+
+### 内置工具
+
+| 工具名 | 说明 | 后端端点 |
+|---|---|---|
+| `fund_qa` | 私募基金合规规则问答 | `POST /api/v1/fund-qa` |
+| `research` | 行业/主题深度投研分析 | `POST /api/v1/research` |
+| `wealth_advisor` | 个性化财富管理咨询 | `POST /api/v1/wealth-advisor` |
+| `wealth_kb` | 金融概念/产品知识检索 | `POST /api/v1/wealth-kb` |
+| `finance_data` | 实时行情/财务/宏观数据（MCP 聚合路由） | `POST /api/v1/finance-data` |
+
+安全说明：Web 场景下 pi 内置编码工具（bash/edit/write 等）全部禁用，仅启用上述自定义工具白名单。
+
+### SSE 事件契约
+
+`POST /api/agent/chat`（body: `{message, session_id?}`）返回 SSE 流，事件类型：
+`session`（会话确认）→ `content_delta`（文本增量）→ `tool_use` / `tool_result`（工具卡片）→ `done`；出错时发送 `error` 事件。用户断开连接即自动中止生成，也可 `POST /api/agent/chat/stop` 显式停止。
+
+### 本地启动
+
+```bash
+# 1. 后端（:8002）
+pip install -r requirements.txt
+python web_api.py
+
+# 2. agent-server（:8003，Node >= 22）
+cd agent-server
+npm install
+npm run dev          # 开发模式（tsx watch）
+# 或 npm run build && npm start
+
+# 3. 前端（:5173，vite 已配置 /api/agent 代理）
+cd frontend && npm install && npm run dev
+```
+
+### 环境变量
+
+| 变量 | 默认值 | 说明 |
+|---|---|---|
+| `PORT` | `8003` | agent-server 监听端口 |
+| `BACKEND_URL` | `http://localhost:8002` | FastAPI 后端地址（容器内为 `http://backend:8002`） |
+| `LLM_API_KEY` | - | OpenAI 兼容 API Key（回退读取 `DASHSCOPE_API_KEY`） |
+| `LLM_BASE_URL` | dashscope compatible-mode | OpenAI 兼容端点 |
+| `LLM_MODEL_NAME` | `Qwen-Turbo-2025-04-28` | 模型名 |
+| `SESSION_MAX_COUNT` | `50` | 最大并发会话数（LRU 淘汰） |
+| `SESSION_IDLE_TIMEOUT_MS` | `1800000` | 会话空闲回收时间 |
+
+### Docker 部署
+
+```bash
+docker-compose up -d --build
+# 服务拓扑：backend(:8002) ← agent-server(:8003) ← frontend(:80, nginx 反代)
+# nginx 已配置 /wealth-advisor/api/agent/ → agent-server:8003（SSE 不缓冲）
+```
+
+---
+
 ## 快速开始
 
 ### 1. 安装依赖

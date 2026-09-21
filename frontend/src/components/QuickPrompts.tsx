@@ -24,6 +24,14 @@ const prompts: Record<TabType, string[]> = {
     'XX策略产品的历史业绩和回撤情况如何',
     'XX基金赎回后资金多久到账，标准话术是什么',
   ],
+  /** 恐贪指数为独立页面（FearGreedPage），无聊天快捷提问 */
+  'fear-greed': [],
+  agent: [
+    '查询上证指数今日行情',
+    '分析一下贵州茅台',
+    '新能源汽车行业投资机会',
+    '帮我查一下XX产品的准入条件和购买门槛',
+  ],
 }
 
 interface Props {
@@ -32,7 +40,7 @@ interface Props {
 
 export default function QuickPrompts({ onSelect }: Props) {
   const activeTab = useChatStore((s) => s.activeTab)
-  const items = prompts[activeTab]
+  const items = prompts[activeTab] ?? []
 
   return (
     <div className="flex flex-wrap gap-2">

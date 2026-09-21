@@ -492,6 +492,125 @@ export async function wealthAdvisorStream(
   return consumeChatStream(`${API_BASE}/wealth-advisor/stream?${params}`, handlers || {}, apiKey, signal)
 }
 
+/* ========== 智能体 Agent 对话（SSE，agent-server:8003） ========== */
+
+/** 智能体服务基础地址（nginx 代理 /wealth-advisor/api/agent → agent-server） */
+const AGENT_API_BASE = `${import.meta.env.BASE_URL}api/agent`
+
+/** 智能体 SSE 事件回调 */
+export interface AgentStreamHandlers {
+  /** 会话确认（服务端返回 session_id，用于多轮上下文） */
+  onSession?: (sessionId: string) => void
+  /** 文本增量 */
+  onChunk?: (delta: string) => void
+  /** 工具调用开始 */
+  onToolUse?: (tc: { tool_call_id: string; name: string; label: string; args: Record<string, unknown> }) => void
+  /** 工具调用结束 */
+  onToolResult?: (tc: { tool_call_id: string; name: string; label: string; is_error: boolean; preview: string }) => void
+}
+
+/**
+ * 智能体流式对话（POST SSE）
+ * 事件契约：session / message_start / content_delta / tool_use / tool_result / message_end / error / done
+ * 服务端 error 事件与 HTTP 错误以 throw 上报；done 事件正常返回
+ */
+export async function agentChatStream(
+  message: string,
+  sessionId?: string,
+  apiKey?: string,
+  handlers?: AgentStreamHandlers,
+  signal?: AbortSignal,
+): Promise<void> {
+  const controller = new AbortController()
+  const timeoutId = setTimeout(() => controller.abort(new Error('请求超时')), DEFAULT_TIMEOUT)
+  if (signal) {
+    if (signal.aborted) controller.abort()
+    else signal.addEventListener('abort', () => controller.abort(signal.reason))
+  }
+
+  try {
+    const response = await fetch(`${AGENT_API_BASE}/chat`, {
+      method: 'POST',
+      headers: {
+        ...buildChatStreamHeaders(apiKey),
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ message, session_id: sessionId || undefined }),
+      signal: controller.signal,
+    })
+    if (!response.ok) {
+      const err = await response.json().catch(() => ({ detail: `请求失败 (HTTP ${response.status})` }))
+      throw new Error(err.detail || `HTTP ${response.status}`)
+    }
+
+    const reader = response.body?.getReader()
+    if (!reader) throw new Error('无法读取流数据')
+
+    const decoder = new TextDecoder()
+    let buffer = ''
+
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      if (controller.signal.aborted) break
+
+      buffer += decoder.decode(value, { stream: true })
+      const lines = buffer.split('\n')
+      buffer = lines.pop() || ''
+
+      for (const line of lines) {
+        if (!line.startsWith('data: ')) continue
+        let event: Record<string, unknown>
+        try {
+          event = JSON.parse(line.slice(6))
+        } catch {
+          continue
+        }
+        switch (event.event) {
+          case 'session':
+            if (typeof event.session_id === 'string') handlers?.onSession?.(event.session_id)
+            break
+          case 'content_delta':
+            if (typeof event.delta === 'string') handlers?.onChunk?.(event.delta)
+            break
+          case 'tool_use':
+            handlers?.onToolUse?.({
+              tool_call_id: String(event.tool_call_id),
+              name: String(event.name),
+              label: String(event.label),
+              args: (event.args as Record<string, unknown>) || {},
+            })
+            break
+          case 'tool_result':
+            handlers?.onToolResult?.({
+              tool_call_id: String(event.tool_call_id),
+              name: String(event.name),
+              label: String(event.label),
+              is_error: Boolean(event.is_error),
+              preview: typeof event.preview === 'string' ? event.preview : '',
+            })
+            break
+          case 'error':
+            throw new Error(String(event.error || '智能体服务错误'))
+          case 'done':
+            return
+        }
+      }
+    }
+  } finally {
+    clearTimeout(timeoutId)
+  }
+}
+
+/** 停止智能体生成（显式停止；断开 SSE 连接时服务端也会自动中止） */
+export async function stopAgentChat(sessionId: string, apiKey?: string): Promise<void> {
+  await fetchWithTimeout(`${AGENT_API_BASE}/chat/stop`, {
+    method: 'POST',
+    headers: getHeaders(apiKey),
+    body: JSON.stringify({ session_id: sessionId }),
+  })
+}
+
 /* ========== 恐惧贪婪指数 API ========== */
 
 /** 5 因子得分（0-100） */

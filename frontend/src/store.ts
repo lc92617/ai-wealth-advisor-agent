@@ -2,7 +2,7 @@ import { create } from 'zustand'
 import type { ToastItem } from './components/Toast'
 import type { AuthUser } from './api'
 
-export type TabType = 'fund-qa' | 'research' | 'wealth-advisor' | 'wealth-kb' | 'fear-greed'
+export type TabType = 'fund-qa' | 'research' | 'wealth-advisor' | 'wealth-kb' | 'fear-greed' | 'agent'
 export type ThemeType = 'light' | 'dark'
 
 /** 生成 UUID，兼容非安全上下文（HTTP）下 crypto.randomUUID 不可用的情况 */
@@ -25,6 +25,19 @@ export interface Message {
   timestamp: number
   /** 用户反馈：1=赞, -1=踩, 0=无 */
   feedback?: 1 | -1 | 0
+  /** 智能体消息：工具调用卡片（按调用顺序） */
+  toolCalls?: ToolCallInfo[]
+}
+
+/** 智能体工具调用信息（消息内渲染为卡片） */
+export interface ToolCallInfo {
+  id: string
+  name: string
+  label: string
+  args: Record<string, unknown>
+  status: 'running' | 'done' | 'error'
+  /** 工具结果预览（完成后填充） */
+  preview?: string
 }
 
 /** 流式投研阶段的进度状态 */
@@ -86,6 +99,10 @@ interface ChatStore {
   toggleTheme: () => void
   /** 移除最后一条AI消息（用于重新生成） */
   removeLastAssistantMessage: () => string | null
+  /** 更新指定消息（智能体流式：追加内容/更新工具卡片；流式期间不落盘） */
+  updateMessage: (id: string, updater: (m: Message) => Message) => void
+  /** 立即持久化当前状态（流式结束后调用） */
+  persistNow: () => void
   /** 设置当前登录用户 */
   setAuthUser: (user: AuthUser | null) => void
   /** Toast通知管理 */
@@ -124,8 +141,8 @@ export const useChatStore = create<ChatStore>((set, get) => {
     theme: (persisted.theme as ThemeType) || 'light',
     authUser: (persisted.authUser as AuthUser) || null,
     toasts: [],
-    tabMessages: { 'fund-qa': persisted.messages || [], 'research': [], 'wealth-advisor': [], 'wealth-kb': [], 'fear-greed': [] },
-    tabThreadIds: { 'fund-qa': persisted.threadId || uuid(), 'research': uuid(), 'wealth-advisor': uuid(), 'wealth-kb': uuid(), 'fear-greed': uuid() },
+    tabMessages: { 'fund-qa': persisted.messages || [], 'research': [], 'wealth-advisor': [], 'wealth-kb': [], 'fear-greed': [], 'agent': [] },
+    tabThreadIds: { 'fund-qa': persisted.threadId || uuid(), 'research': uuid(), 'wealth-advisor': uuid(), 'wealth-kb': uuid(), 'fear-greed': uuid(), 'agent': uuid() },
 
     addMessage: (message) =>
       set((state) => {
@@ -206,6 +223,16 @@ export const useChatStore = create<ChatStore>((set, get) => {
       persist({ ...get(), ...next })
       return lastUserMsg.content
     },
+
+    updateMessage: (id, updater) =>
+      set((state) => {
+        const next = {
+          messages: state.messages.map((m) => (m.id === id ? updater(m) : m)),
+        }
+        return next
+      }),
+
+    persistNow: () => { persist(get()) },
 
     addToast: (toast) =>
       set((state) => ({

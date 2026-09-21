@@ -1,8 +1,10 @@
+import { useEffect, useRef } from 'react'
 import { Cpu, Plus, Sun, Moon, Settings, LogIn, User, History } from 'lucide-react'
 import { useChatStore, type TabType } from '../store'
 import { logout } from '../api'
 
 const tabs: { key: TabType; label: string; icon: string }[] = [
+  { key: 'agent', label: '智能体', icon: '🤖' },
   { key: 'fund-qa', label: '投顾助手', icon: '💼' },
   { key: 'wealth-kb', label: '财富智库', icon: '📚' },
   { key: 'research', label: '投研分析', icon: '🔬' },
@@ -18,12 +20,27 @@ interface Props {
 
 export default function Header({ onOpenSettings, onOpenLogin, onOpenHistory }: Props) {
   const { activeTab, setActiveTab, newThread, messages, theme, toggleTheme, authUser, setAuthUser } = useChatStore()
+  const navRef = useRef<HTMLElement>(null)
+
+  // 切换Tab时自动将激活项滑动到可视区域
+  useEffect(() => {
+    const nav = navRef.current
+    if (!nav) return
+    const active = nav.querySelector<HTMLButtonElement>('.tab-item[data-active="true"]')
+    if (!active) return
+    const navRect = nav.getBoundingClientRect()
+    const itemRect = active.getBoundingClientRect()
+    // 仅在激活项超出可视范围时滑动
+    if (itemRect.left < navRect.left || itemRect.right > navRect.right) {
+      active.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'center' })
+    }
+  }, [activeTab])
 
   return (
     <header className="glass-heavy sticky top-0 z-50 border-b border-white/30">
-      <div className="mx-auto flex h-16 max-w-4xl items-center justify-between px-5">
+      <div className="mx-auto flex h-16 max-w-4xl items-center justify-between gap-3 px-5">
         {/* Logo区域 */}
-        <div className="flex items-center gap-3">
+        <div className="flex shrink-0 items-center gap-3">
           <div className="glass-light flex h-9 w-9 items-center justify-center rounded-lg">
             <Cpu className="h-5 w-5 text-accent" />
           </div>
@@ -35,30 +52,33 @@ export default function Header({ onOpenSettings, onOpenLogin, onOpenHistory }: P
           </div>
         </div>
 
-        <div className="flex items-center gap-2">
-          {/* 导航标签 */}
-          <nav className="glass-light hidden sm:flex gap-1 rounded-xl p-1">
-            {tabs.map((tab) => (
-              <button
-                key={tab.key}
-                onClick={() => setActiveTab(tab.key)}
-                className={`flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-sm font-medium transition-all duration-200 ${
-                  activeTab === tab.key
-                    ? 'bg-white/80 text-accent shadow-sm ring-1 ring-accent/15 backdrop-blur-sm'
-                    : 'text-text-secondary hover:text-text-primary hover:bg-white/40'
-                }`}
-              >
-                <span className="text-xs">{tab.icon}</span>
-                {tab.label}
-              </button>
-            ))}
+        <div className="flex min-w-0 flex-1 items-center justify-end gap-2 sm:flex-none">
+          {/* PC端导航标签 - 可横向滑动 */}
+          <nav ref={navRef} className="glass-light tab-scroll relative hidden min-w-0 overflow-x-auto rounded-xl p-1 sm:block">
+            <div className="flex gap-1">
+              {tabs.map((tab) => (
+                <button
+                  key={tab.key}
+                  onClick={() => setActiveTab(tab.key)}
+                  data-active={activeTab === tab.key}
+                  className={`tab-item flex shrink-0 items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-sm font-medium transition-all duration-200 ${
+                    activeTab === tab.key
+                      ? 'bg-white/80 text-accent shadow-sm ring-1 ring-accent/15 backdrop-blur-sm'
+                      : 'text-text-secondary hover:text-text-primary hover:bg-white/40'
+                  }`}
+                >
+                  <span className="text-xs">{tab.icon}</span>
+                  {tab.label}
+                </button>
+              ))}
+            </div>
           </nav>
 
           {/* 移动端Tab下拉 */}
           <select
             value={activeTab}
             onChange={(e) => setActiveTab(e.target.value as TabType)}
-            className="sm:hidden glass-light rounded-lg px-2.5 py-1.5 text-xs text-text-primary border border-border focus:outline-none"
+            className="glass-light rounded-lg px-2.5 py-1.5 text-xs text-text-primary border border-border focus:outline-none sm:hidden"
           >
             {tabs.map((t) => (
               <option key={t.key} value={t.key}>{t.icon} {t.label}</option>

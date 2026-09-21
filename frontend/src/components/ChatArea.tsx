@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { CheckCircle2, Loader2, Circle, ClipboardList, Search, Lightbulb, Users, ArrowUpRight } from 'lucide-react'
+import { CheckCircle2, Loader2, Circle, ClipboardList, Search, Lightbulb, Users, ArrowUpRight, Gauge, Bot } from 'lucide-react'
 import { useChatStore } from '../store'
 import { API_BASE } from '../api'
 import MessageBubble from './MessageBubble'
@@ -30,6 +30,12 @@ const examplePrompts: Record<string, string[]> = {
     '适当性管理的最新内部规范要求有哪些',
     'XX策略产品的历史业绩和回撤情况如何',
     'XX基金赎回后资金多久到账，标准话术是什么',
+  ],
+  agent: [
+    '分析贵州茅台并给出投资建议',
+    '新能源行业最近怎么样？值得投资吗？',
+    '什么是量化对冲策略？',
+    '查一下上证指数最新行情',
   ],
 }
 
@@ -83,6 +89,24 @@ const SCENE_GUIDES = {
     bg: 'bg-teal-50',
     suits: ['内部业务制度查询', '产品资料问答', '已入库观点的快速检索', '客户高频问题标准应答'],
     notSuits: ['实时行情数据查询', '联网公开信息搜索', '超出上传资料范围的泛化问答', '替代合规审核与最终决策'],
+  },
+  'fear-greed': {
+    title: '恐贪指数',
+    desc: '基于成交量、ERP、股价强度、避险需求、融资买入占比五因子计算市场恐惧贪婪指数，辅助判断市场情绪与择时参考',
+    icon: Gauge,
+    color: 'text-orange-500',
+    bg: 'bg-orange-50',
+    suits: ['查看最新或指定交易日的恐贪指数', '五因子市场情绪拆解', '生成恐贪指数可视化报告', '推送到企业微信'],
+    notSuits: ['个股买卖点预测', '具体基金产品推荐', '实时交易指令执行'],
+  },
+  agent: {
+    title: '智能体助手',
+    desc: '通用 AI 智能体：自动组合基金问答、投研分析、财富顾问、知识库与实时金融数据工具，多轮对话连续追问',
+    icon: Bot,
+    color: 'text-indigo-500',
+    bg: 'bg-indigo-50',
+    suits: ['组合多工具的复杂问题（查数据+分析+建议）', '多轮连续追问与深入探讨', '实时行情与数据驱动分析', '个性化投资规划咨询'],
+    notSuits: ['实时买卖点预测', '承诺收益的投资建议', '超出金融专业范畴的问题'],
   },
 }
 
@@ -265,8 +289,8 @@ export default function ChatArea({ researchIndustry, researchHorizon, onIndustry
             />
           ))}
 
-          {/* 对话 SSE 流式打字机气泡 */}
-          {isStreaming && activeTab !== 'research' && (
+          {/* 对话 SSE 流式打字机气泡（智能体 Tab 用实时消息渲染，不用打字机） */}
+          {isStreaming && activeTab !== 'research' && activeTab !== 'agent' && (
             <TypewriterBubble text={typewriterText} typing={typewriterActive} />
           )}
 

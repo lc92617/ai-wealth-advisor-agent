@@ -15,6 +15,13 @@ export default defineConfig({
         changeOrigin: true,
         rewrite: (path) => path.replace(/^\/wealth-advisor/, ''),
       },
+      // 通用 Agent 接口：代理到 agent-server（SSE 流式，不缓冲）
+      // 注意：必须放在通用 /wealth-advisor/api 之前，更长前缀优先匹配
+      '/wealth-advisor/api/agent': {
+        target: 'http://localhost:8003',
+        changeOrigin: true,
+        rewrite: (path) => path.replace(/^\/wealth-advisor/, ''),
+      },
       '/wealth-advisor/api': {
         target: 'http://localhost:8002',
         changeOrigin: true,
