@@ -46,6 +46,8 @@ export interface PoolEntry {
   identity: string;
   /** 当前认证头（每次请求更新，工具执行时动态读取） */
   authHeader: string | undefined;
+  /** 该会话的工具名 → 中文标签映射（SSE 事件契约，前端工具卡片展示） */
+  toolLabels: Record<string, string>;
   createdAt: number;
   lastUsedAt: number;
   promptCount: number;
@@ -253,12 +255,13 @@ export class SessionPool {
     identity: string,
   ): Promise<PoolEntry> {
     const holder: { current: string | undefined } = { current: authHeader };
-    const session = await createWealthAgentSession(() => holder.current);
+    const { session, built } = await createWealthAgentSession(() => holder.current);
 
     const entry: PoolEntry = {
       sessionId: id,
       session,
       identity,
+      toolLabels: built.toolLabels,
       createdAt: Date.now(),
       lastUsedAt: Date.now(),
       promptCount: 0,

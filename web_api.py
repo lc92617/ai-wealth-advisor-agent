@@ -19,7 +19,7 @@ import time
 import tempfile
 import threading
 import uuid
-from typing import Optional, List, Tuple
+from typing import Optional, List, Tuple, Dict
 from datetime import datetime
 from contextlib import asynccontextmanager
 
@@ -237,7 +237,7 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=cors_origins_list,
     allow_credentials=True,
-    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["Content-Type", "Authorization", "X-API-Key"],
     max_age=3600,
 )
@@ -967,6 +967,207 @@ async def wealth_kb_stream(
     return StreamingResponse(generate(), media_type="text/event-stream")
 
 
+# ========== 智能体集成注册中心（agent-server 动态工具来源） ==========
+
+class IntegrationUpsert(BaseModel):
+    """创建/更新集成请求"""
+    name: str = Field(..., description="集成唯一标识（字母/数字/连字符/下划线）", min_length=1, max_length=64)
+    type: str = Field(..., description="集成类型：http（后端HTTP工具）/ mcp（标准MCP Server）")
+    label: str = Field(default="", description="展示标签（前端工具卡片）", max_length=100)
+    description: Optional[str] = Field(None, description="工具描述（进入系统提示词）", max_length=2000)
+    enabled: bool = Field(default=True, description="是否启用")
+    config: dict = Field(default_factory=dict, description="集成配置（http: endpoint/method/parameters/defaults；mcp: url/headers 或 command/args/env）")
+
+
+class IntegrationTestResultRequest(BaseModel):
+    """测试连接结果回写请求（agent-server 测试完成后调用）"""
+    status: str = Field(..., description="测试结果：ok / error")
+    message: str = Field(default="", description="结果说明或错误信息", max_length=500)
+    tool_count: int = Field(default=0, description="发现的工具数量（MCP）")
+
+
+class IntegrationImportRequest(BaseModel):
+    """导入标准 mcpServers JSON 请求（Claude Desktop / Cursor 通用格式）"""
+    mcp_servers: dict = Field(..., description='标准格式 {"mcpServers": {...}} 的 mcpServers 值部分')
+    overwrite: bool = Field(default=False, description="同名集成是否覆盖更新")
+
+
+_INTEGRATION_NAME_RE = None  # 懒编译
+
+
+def _validate_integration_payload(item: IntegrationUpsert) -> None:
+    """校验集成载荷（名称格式 + 按类型校验 config 关键字段）"""
+    import re
+    global _INTEGRATION_NAME_RE
+    if _INTEGRATION_NAME_RE is None:
+        _INTEGRATION_NAME_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
+    if not _INTEGRATION_NAME_RE.match(item.name):
+        raise HTTPException(status_code=400, detail="集成名称仅允许字母/数字/连字符/下划线，长度 1-64")
+
+    cfg = item.config or {}
+    if item.type == "http":
+        endpoint = str(cfg.get("endpoint") or "").strip()
+        if not endpoint.startswith("/"):
+            raise HTTPException(status_code=400, detail="http 集成必须配置以 / 开头的 endpoint（如 /api/v1/fund-qa）")
+        method = str(cfg.get("method") or "POST").upper()
+        if method not in ("GET", "POST"):
+            raise HTTPException(status_code=400, detail="http 集成 method 仅支持 GET / POST")
+        params = cfg.get("parameters")
+        if params is not None and not isinstance(params, dict):
+            raise HTTPException(status_code=400, detail="http 集成 parameters 必须是 JSON Schema 对象")
+        defaults = cfg.get("defaults")
+        if defaults is not None and not isinstance(defaults, dict):
+            raise HTTPException(status_code=400, detail="http 集成 defaults 必须是对象")
+    elif item.type == "mcp":
+        url = str(cfg.get("url") or "").strip()
+        command = str(cfg.get("command") or "").strip()
+        if not url and not command:
+            raise HTTPException(status_code=400, detail="mcp 集成必须配置 url（HTTP/SSE）或 command（stdio）")
+        if url and not url.startswith(("http://", "https://")):
+            raise HTTPException(status_code=400, detail="mcp 集成 url 必须以 http:// 或 https:// 开头")
+        headers = cfg.get("headers")
+        if headers is not None and not isinstance(headers, dict):
+            raise HTTPException(status_code=400, detail="mcp 集成 headers 必须是对象（如 Authorization）")
+        args = cfg.get("args")
+        if args is not None and not isinstance(args, list):
+            raise HTTPException(status_code=400, detail="mcp 集成 args 必须是字符串数组")
+        env = cfg.get("env")
+        if env is not None and not isinstance(env, dict):
+            raise HTTPException(status_code=400, detail="mcp 集成 env 必须是对象")
+    else:
+        raise HTTPException(status_code=400, detail="集成 type 仅支持 http / mcp")
+
+
+@app.get("/api/v1/integrations", tags=["智能体集成"])
+async def list_agent_integrations(
+    enabled_only: bool = False, api_key: str = Depends(verify_api_key)
+):
+    """获取集成列表（agent-server 建会话时拉取 enabled_only=true 的清单动态构建工具）"""
+    return db.list_integrations(enabled_only=enabled_only)
+
+
+@app.post("/api/v1/integrations", tags=["智能体集成"])
+async def create_agent_integration(
+    item: IntegrationUpsert, api_key: str = Depends(verify_api_key)
+):
+    """创建集成（http 工具或 MCP Server）"""
+    _validate_integration_payload(item)
+    created = db.create_integration(item.model_dump())
+    if created is None:
+        raise HTTPException(status_code=409, detail=f"集成 {item.name} 已存在")
+    logger.info("创建智能体集成: %s (%s)", item.name, item.type)
+    return created
+
+
+@app.put("/api/v1/integrations/{name}", tags=["智能体集成"])
+async def update_agent_integration(
+    name: str, item: IntegrationUpsert, api_key: str = Depends(verify_api_key)
+):
+    """更新集成（配置变更会清除测试状态；进行中的会话不受影响，新会话生效）"""
+    existing = db.get_integration(name)
+    if existing is None:
+        raise HTTPException(status_code=404, detail=f"集成 {name} 不存在")
+    if item.name != name:
+        raise HTTPException(status_code=400, detail="集成名称不可变更")
+    if item.type != existing["type"]:
+        raise HTTPException(status_code=400, detail=f"集成 type 不可变更（当前为 {existing['type']}）")
+    _validate_integration_payload(item)
+    updated = db.update_integration(name, item.model_dump())
+    logger.info("更新智能体集成: %s", name)
+    return updated
+
+
+@app.patch("/api/v1/integrations/{name}/enabled", tags=["智能体集成"])
+async def toggle_agent_integration(
+    name: str, enabled: bool, api_key: str = Depends(verify_api_key)
+):
+    """快速启停集成（新会话生效）"""
+    if not db.set_integration_enabled(name, enabled):
+        raise HTTPException(status_code=404, detail=f"集成 {name} 不存在")
+    return {"name": name, "enabled": enabled}
+
+
+@app.delete("/api/v1/integrations/{name}", tags=["智能体集成"])
+async def delete_agent_integration(name: str, api_key: str = Depends(verify_api_key)):
+    """删除集成"""
+    if not db.delete_integration(name):
+        raise HTTPException(status_code=404, detail=f"集成 {name} 不存在")
+    logger.info("删除智能体集成: %s", name)
+    return {"message": f"集成 {name} 已删除"}
+
+
+@app.post("/api/v1/integrations/{name}/test-result", tags=["智能体集成"])
+async def report_integration_test_result(
+    name: str, result: IntegrationTestResultRequest, api_key: str = Depends(verify_api_key)
+):
+    """回写测试连接结果（agent-server 测试完成后调用，前端展示用）"""
+    if result.status not in ("ok", "error"):
+        raise HTTPException(status_code=400, detail="status 仅支持 ok / error")
+    if not db.update_integration_test_result(name, result.status, result.message, result.tool_count):
+        raise HTTPException(status_code=404, detail=f"集成 {name} 不存在")
+    return {"ok": True}
+
+
+@app.post("/api/v1/integrations/import", tags=["智能体集成"])
+async def import_agent_integrations(
+    request: IntegrationImportRequest, api_key: str = Depends(verify_api_key)
+):
+    """
+    批量导入标准 mcpServers 格式配置（Claude Desktop / Cursor / Cline 通用格式）。
+
+    请求体 mcp_servers 即标准 JSON 中 "mcpServers" 的值，例如：
+    {"afa-mcp": {"url": "http://host:5300/mcp", "headers": {...}, "disabled": false}}
+    """
+    imported, skipped, errors = [], [], []
+    for name, cfg in (request.mcp_servers or {}).items():
+        if not isinstance(cfg, dict):
+            errors.append(f"{name}: 配置必须是对象")
+            continue
+        # disabled 字段映射为 enabled
+        enabled = not cfg.get("disabled", False)
+        payload = {
+            "name": str(name),
+            "type": "mcp",
+            "label": str(cfg.get("label") or name),
+            "description": str(cfg.get("description") or "") or None,
+            "enabled": enabled,
+            "config": {
+                k: cfg[k] for k in ("url", "headers", "command", "args", "env") if k in cfg
+            },
+        }
+        try:
+            _validate_integration_payload(IntegrationUpsert(**payload))
+        except HTTPException as e:
+            errors.append(f"{name}: {e.detail}")
+            continue
+
+        existing = db.get_integration(payload["name"])
+        if existing is None:
+            db.create_integration(payload)
+            imported.append(payload["name"])
+        elif request.overwrite:
+            db.update_integration(payload["name"], payload)
+            imported.append(payload["name"])
+        else:
+            skipped.append(payload["name"])
+    logger.info("导入智能体集成: 新增/更新=%d 跳过=%d 失败=%d", len(imported), len(skipped), len(errors))
+    return {"imported": imported, "skipped": skipped, "errors": errors}
+
+
+@app.get("/api/v1/integrations/export", tags=["智能体集成"])
+async def export_agent_integrations(api_key: str = Depends(verify_api_key)):
+    """导出 MCP 集成为标准 mcpServers 格式（可直接粘贴到 Claude Desktop / Cursor 等工具）"""
+    mcp_servers: Dict[str, dict] = {}
+    for item in db.list_integrations():
+        if item["type"] != "mcp":
+            continue
+        cfg = dict(item.get("config") or {})
+        if not item.get("enabled"):
+            cfg["disabled"] = True
+        mcp_servers[item["name"]] = cfg
+    return {"mcpServers": mcp_servers}
+
+
 # ========== 客户管理 & 对话管理端点 ==========
 
 @app.get("/api/v1/customers", tags=["客户管理"])
@@ -1112,14 +1313,6 @@ def _load_fear_greed_module():
     return fg
 
 
-class FearGreedGenerateRequest(BaseModel):
-    """恐惧贪婪指数生成请求"""
-
-    data_xlsx: Optional[str] = Field(
-        default=None, description="Wind 底稿 Excel 路径；缺省使用项目内置底稿"
-    )
-
-
 async def _generate_and_save_fear_greed(data_xlsx: str) -> dict:
     """生成恐惧贪婪指数（方案B）并入库，返回 API 响应体。供本地底稿与上传底稿端点共用。"""
     try:
@@ -1170,25 +1363,6 @@ async def _generate_and_save_fear_greed(data_xlsx: str) -> dict:
         "csv_url": f"/api/v1/fear-greed/{result['trade_date']}/csv",
         "saved": saved is not None,
     }
-
-
-@app.post("/api/v1/fear-greed/generate", tags=["恐惧贪婪指数"])
-async def generate_fear_greed(
-    request: FearGreedGenerateRequest, api_key: str = Depends(verify_api_key)
-):
-    """
-    生成每日恐惧贪婪指数（方案B），并将 HTML/CSV 快照与 5 因子结果入库。
-
-    不落地本地文件，HTML/CSV 仅存放在数据库（fear_greed_daily 表）。
-    按交易日去重覆盖，重复调用同一天只会更新该日记录。
-    """
-    data_xlsx = request.data_xlsx or DEFAULT_FEAR_GREED_XLSX
-
-    if not os.path.isfile(data_xlsx):
-        raise HTTPException(status_code=400, detail=f"数据底稿不存在: {data_xlsx}")
-
-    return await _generate_and_save_fear_greed(data_xlsx)
-
 
 @app.post("/api/v1/fear-greed/upload-generate", tags=["恐惧贪婪指数"])
 async def upload_generate_fear_greed(
@@ -1318,12 +1492,13 @@ async def fear_greed_public_report_latest(t: Optional[str] = None):
     """
     最新交易日的恐惧贪婪指数独立报告页（HTML，无鉴权）；
     供企业微信等第三方链接直接打开。设了 FEAR_GREED_PUBLIC_TOKEN 时需要 ?t=<token>。
+    返回前注入埋点脚本（见 /api/v1/track/event）。
     """
     _verify_fear_greed_public_token(t)
     record = db.get_latest_fear_greed_daily(include_content=True)
     if record is None or not record.get("html_content"):
         raise HTTPException(status_code=404, detail="暂无恐惧贪婪指数报告，请先调用 /api/v1/fear-greed/generate")
-    return HTMLResponse(content=record["html_content"])
+    return HTMLResponse(content=_inject_tracker(record["html_content"], record["trade_date"]))
 
 
 @app.get("/fear-greed/report/{trade_date}", tags=["恐惧贪婪指数-公开页面"], include_in_schema=False)
@@ -1331,13 +1506,267 @@ async def fear_greed_public_report(trade_date: str, t: Optional[str] = None):
     """
     指定交易日的恐惧贪婪指数独立报告页（HTML，无鉴权）；
     供企业微信等第三方链接直接打开。设了 FEAR_GREED_PUBLIC_TOKEN 时需要 ?t=<token>。
+    返回前注入埋点脚本（见 /api/v1/track/event）。
     """
     _verify_fear_greed_public_token(t)
     normalized = _normalize_trade_date(trade_date)
     record = db.get_fear_greed_daily(normalized, include_content=True)
     if record is None or not record.get("html_content"):
         raise HTTPException(status_code=404, detail=f"{normalized} 无恐惧贪婪指数报告")
-    return HTMLResponse(content=record["html_content"])
+    return HTMLResponse(content=_inject_tracker(record["html_content"], record["trade_date"]))
+
+
+# ========== 页面前端统一埋点（身份提供方无关，企微 OAuth 为其中一种 provider） ==========
+
+# 注入到页面 </body> 前的埋点脚本（通过 _inject_tracker 参数化）：
+# - PROVIDER 指示身份提供方；企微内置浏览器且 URL 无 code 时，先跳 OAuth 静默授权
+#   （snsapi_base，用户无感），回跳携带 code 后由本脚本上报，后端按 provider 解析身份落库；
+# - 其他浏览器/未配置授权的 provider 直接匿名上报，后端记 IP/UA；
+# - pagehide 时通过 sendBeacon 上报停留时长。
+_TRACKER_JS_TEMPLATE = """
+<script>
+(function () {
+  var EVENT_KEY = '__EVENT_KEY__';
+  var PROVIDER = '__PROVIDER__';
+  var EVENT_VIEW = '__EVENT_VIEW__';
+  var EVENT_CLOSE = '__EVENT_CLOSE__';
+  var CORP_ID = '__CORP_ID__';
+  var AGENT_ID = '__AGENT_ID__';
+  var API = '/api/v1/track/event';
+  var params = new URLSearchParams(location.search);
+  var code = params.get('code');
+
+  function sid() {
+    var k = '_track_sid', v = null;
+    try { v = sessionStorage.getItem(k); } catch (e) {}
+    if (!v) {
+      v = (window.crypto && crypto.randomUUID)
+        ? crypto.randomUUID()
+        : 'sid-' + Date.now() + '-' + Math.random().toString(36).slice(2);
+      try { sessionStorage.setItem(k, v); } catch (e) {}
+    }
+    return v;
+  }
+
+  function report(payload) {
+    payload.t = params.get('t');
+    try {
+      var body = JSON.stringify(payload);
+      if (navigator.sendBeacon) {
+        navigator.sendBeacon(API, new Blob([body], {type: 'application/json'}));
+      } else {
+        fetch(API, {method: 'POST', headers: {'Content-Type': 'application/json'},
+                    body: body, keepalive: true}).catch(function () {});
+      }
+    } catch (e) {}
+  }
+
+  // provider=wework：企微内置浏览器且未携带 code 时，先走 OAuth 静默授权获取身份
+  if (PROVIDER === 'wework' && /wxwork/i.test(navigator.userAgent) && CORP_ID && !code) {
+    var redirect = encodeURIComponent(location.origin + location.pathname + location.search);
+    location.replace(
+      'https://open.weixin.qq.com/connect/oauth2/authorize' +
+      '?appid=' + CORP_ID +
+      '&redirect_uri=' + redirect +
+      '&response_type=code&scope=snsapi_base&state=track' +
+      (AGENT_ID ? '&agentid=' + AGENT_ID : '') +
+      '#wechat_redirect');
+    return;
+  }
+  // 其他 provider 的静默授权分支可按需扩展（如微信公众号网页授权）
+
+  // code 一次性且短时效：上报后从地址栏移除，避免刷新时重复使用
+  if (code) {
+    params.delete('code');
+    params.delete('state');
+    var qs = params.toString();
+    try { history.replaceState(null, '', location.pathname + (qs ? '?' + qs : '')); } catch (e) {}
+  }
+
+  var start = Date.now();
+  report({event_type: EVENT_VIEW, event_key: EVENT_KEY, provider: PROVIDER,
+          auth_code: code, session_id: sid()});
+
+  addEventListener('pagehide', function () {
+    report({event_type: EVENT_CLOSE, event_key: EVENT_KEY, provider: PROVIDER,
+            session_id: sid(), extra: {duration_ms: Date.now() - start}});
+  });
+})();
+</script>
+"""
+
+
+def _inject_tracker(
+    html: str,
+    event_key: str,
+    provider: str = "wework",
+    view_event: str = "report_view",
+    close_event: str = "report_close",
+) -> str:
+    """
+    在页面 HTML 的 </body> 前注入埋点脚本（历史已生成的页面同样生效）。
+
+    :param html: 页面 HTML
+    :param event_key: 业务键（如交易日 trade_date、报告 ID）
+    :param provider: 身份提供方；传空串则纯匿名埋点（不做 OAuth 跳转）
+    :param view_event / close_event: 进入/离开页面的事件类型名
+    """
+    js = (
+        _TRACKER_JS_TEMPLATE
+        .replace("__EVENT_KEY__", str(event_key))
+        .replace("__PROVIDER__", provider or "")
+        .replace("__EVENT_VIEW__", view_event)
+        .replace("__EVENT_CLOSE__", close_event)
+        .replace("__CORP_ID__", os.getenv("WEWORK_CORP_ID", "") if provider == "wework" else "")
+        .replace("__AGENT_ID__", os.getenv("WEWORK_AGENT_ID", "") if provider == "wework" else "")
+    )
+    if "</body>" in html:
+        return html.replace("</body>", js + "</body>", 1)
+    return html + js
+
+
+# 埋点上报接口简易 IP 限流（滑动窗口防刷；进程内实现，重启清零）
+_track_rate_lock = threading.Lock()
+_track_rate_hits: dict = {}
+_TRACK_RATE_LIMIT = 60      # 每 IP 每窗口最大上报次数
+_TRACK_RATE_WINDOW = 60.0   # 窗口长度（秒）
+
+
+def _track_rate_allowed(ip: str) -> bool:
+    now = time.time()
+    with _track_rate_lock:
+        hits = [ts for ts in _track_rate_hits.get(ip, []) if now - ts < _TRACK_RATE_WINDOW]
+        if len(hits) >= _TRACK_RATE_LIMIT:
+            _track_rate_hits[ip] = hits
+            return False
+        hits.append(now)
+        _track_rate_hits[ip] = hits
+        if len(_track_rate_hits) > 10000:  # 防止字典无限增长
+            for k in [k for k, v in _track_rate_hits.items() if now - v[-1] > _TRACK_RATE_WINDOW]:
+                del _track_rate_hits[k]
+    return True
+
+
+class TrackEventRequest(BaseModel):
+    event_type: str = Field(..., max_length=32, description="事件类型，如 report_view / report_close")
+    event_key: str = Field("", max_length=64, description="业务键，如交易日 trade_date、报告 ID")
+    provider: Optional[str] = Field(None, max_length=32, description="身份提供方，如 wework；空=匿名")
+    auth_code: Optional[str] = Field(None, max_length=128, description="OAuth 授权 code（一次性，短时效，按 provider 解析）")
+    user_id: Optional[str] = Field(None, max_length=64, description="前端已知的用户标识（自有登录体系页面直接上报）")
+    user_name: Optional[str] = Field(None, max_length=128, description="用户展示名（配合 user_id 使用）")
+    t: Optional[str] = Field(None, description="页面共享令牌（配置 TRACK_PUBLIC_TOKEN / FEAR_GREED_PUBLIC_TOKEN 时必填）")
+    session_id: Optional[str] = Field(None, max_length=64, description="前端会话 ID")
+    extra: Optional[dict] = Field(None, description="附加数据，如停留时长")
+
+
+def _verify_track_token(token: Optional[str] = None) -> None:
+    """
+    校验埋点上报的共享令牌。优先使用通用 TRACK_PUBLIC_TOKEN；
+    未配置时回退 FEAR_GREED_PUBLIC_TOKEN（兼容现有恐贪报告页透传的 t）。
+    两者均未配置时直接放行。
+    """
+    expected = os.getenv("TRACK_PUBLIC_TOKEN", "").strip() or os.getenv("FEAR_GREED_PUBLIC_TOKEN", "").strip()
+    if not expected:
+        return
+    if (token or "").strip() != expected:
+        raise HTTPException(status_code=403, detail="令牌错误")
+
+
+# ---- 身份解析器注册表：新增身份提供方时在此注册一个解析函数即可 ----
+
+def _resolve_wework_identity(auth_code: str) -> Optional[Dict[str, str]]:
+    """企微 OAuth code -> {user_id, user_name}；解析失败返回 None（降级匿名）"""
+    if get_wework_client is None:
+        return None
+    client = get_wework_client()
+    if not client.configured:
+        return None
+    try:
+        info = client.get_userinfo_by_code(auth_code)
+    except Exception as e:
+        # code 一次性且短时效（如用户刷新页面重复使用），降级为匿名记录
+        logger.warning("埋点解析 wework 身份失败（降级为匿名）: %s", e)
+        return None
+    user_id = info.get("userid") or info.get("openid")
+    if not user_id:
+        return None
+    return {"user_id": user_id, "user_name": info.get("name") or ""}
+
+
+_TRACK_IDENTITY_RESOLVERS = {
+    "wework": _resolve_wework_identity,
+}
+
+
+@app.post("/api/v1/track/event", tags=["统一埋点"])
+async def track_event(request: TrackEventRequest, http_request: Request):
+    """
+    前端统一埋点上报（无鉴权，供各类公开页面调用）。
+
+    - 配置了 TRACK_PUBLIC_TOKEN（或 FEAR_GREED_PUBLIC_TOKEN）时校验 t 令牌；
+    - 携带 auth_code 时按 provider 调用对应解析器换取用户标识，失败降级为匿名；
+    - 前端自有登录体系的页面可直接上报 provider/user_id/user_name；
+    - 按 IP 限流防刷。
+    """
+    _verify_track_token(request.t)
+
+    client_ip = http_request.client.host if http_request.client else ""
+    if not _track_rate_allowed(client_ip):
+        raise HTTPException(status_code=429, detail="上报过于频繁，请稍后再试")
+
+    provider = (request.provider or "").strip()
+    user_id = user_name = None
+    if request.auth_code:
+        resolver = _TRACK_IDENTITY_RESOLVERS.get(provider)
+        if resolver:
+            identity = resolver(request.auth_code)
+            if identity:
+                user_id = identity.get("user_id")
+                user_name = identity.get("user_name") or ""
+    elif request.user_id:
+        # 前端已登录页面（如自有账号体系）直接上报用户标识
+        user_id = request.user_id
+        user_name = request.user_name or ""
+        provider = provider or "custom"
+
+    event_id = db.insert_track_event(
+        event_type=request.event_type,
+        event_key=request.event_key,
+        provider=provider,
+        user_id=user_id,
+        user_name=user_name,
+        session_id=request.session_id,
+        ip=client_ip,
+        user_agent=(http_request.headers.get("user-agent") or "")[:512],
+        extra=request.extra,
+    )
+    return {"ok": True, "event_id": event_id, "anonymous": user_id is None}
+
+
+@app.get("/api/v1/track/events", tags=["统一埋点"])
+async def list_track_events(
+    event_type: Optional[str] = None,
+    event_key: Optional[str] = None,
+    provider: Optional[str] = None,
+    limit: int = 100,
+    offset: int = 0,
+    api_key: str = Depends(verify_api_key),
+):
+    """查询埋点事件明细（管理端用，需 API Key）"""
+    limit = max(1, min(limit, 500))
+    return db.get_track_events(event_type=event_type, event_key=event_key,
+                               provider=provider, limit=limit, offset=offset)
+
+
+@app.get("/api/v1/track/stats", tags=["统一埋点"])
+async def track_stats(
+    event_type: str,
+    event_key: Optional[str] = None,
+    provider: Optional[str] = None,
+    api_key: str = Depends(verify_api_key),
+):
+    """统计指定事件的 PV/UV（管理端用，需 API Key）"""
+    return db.get_track_stats(event_type, event_key, provider)
 
 
 class FearGreedPushWeworkRequest(BaseModel):

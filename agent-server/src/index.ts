@@ -6,6 +6,8 @@
  *   POST /api/agent/chat      SSE 流式对话（多轮，携带 session_id）
  *   POST /api/agent/chat/stop 停止指定会话的生成
  *   GET  /api/agent/sessions  会话池统计
+ *   POST /api/agent/integrations/test          测试集成连接（MCP/HTTP）
+ *   POST /api/agent/integrations/cache/refresh 清空集成清单缓存
  */
 
 import express from 'express';
@@ -13,6 +15,8 @@ import { config } from './config.js';
 import { getModelRuntime, resolveModel } from './pi-session.js';
 import { SessionPool } from './session-pool.js';
 import { createAgentRouter } from './routes/chat.js';
+import { createIntegrationsRouter } from './routes/integrations.js';
+import { mcpManager } from './integrations.js';
 
 const app = express();
 app.use(express.json({ limit: '1mb' }));
@@ -23,7 +27,7 @@ app.use((req, res, next) => {
   if (origin && (config.corsOrigins.length === 0 || config.corsOrigins.includes(origin))) {
     res.setHeader('Access-Control-Allow-Origin', origin);
     res.setHeader('Vary', 'Origin');
-    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
     res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-API-Key');
   }
   if (req.method === 'OPTIONS') {
@@ -92,6 +96,10 @@ app.get('/api/agent/health', async (_req, res) => {
 const pool = new SessionPool();
 app.use('/api/agent', createAgentRouter(pool));
 
+// ========== 集成管理路由（连接测试 / 缓存刷新） ==========
+
+app.use('/api/agent/integrations', createIntegrationsRouter());
+
 // ========== 启动 ==========
 
 const server = app.listen(config.port, () => {
@@ -107,6 +115,7 @@ const server = app.listen(config.port, () => {
 function shutdown() {
   console.log('[agent-server] shutting down...');
   pool.dispose();
+  mcpManager.closeAll();
   server.close(() => process.exit(0));
   setTimeout(() => process.exit(1), 5000).unref();
 }

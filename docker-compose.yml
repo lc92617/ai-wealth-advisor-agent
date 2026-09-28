@@ -71,13 +71,18 @@ services:
       - TZ=Asia/Shanghai
       # 容器网络内经 compose DNS 访问后端；host 网络部署时改为 http://127.0.0.1:8002
       - BACKEND_URL=${AGENT_BACKEND_URL:-http://backend:8002}
+      # LLM 配置优先从挂载的 .env 读取（见 volumes）；此处不能带非空默认值，
+      # 否则会压制 .env 中的自定义端点（如 minimax），默认值由代码内 fallback 提供
       - LLM_API_KEY=${LLM_API_KEY:-${DASHSCOPE_API_KEY:-}}
-      - LLM_BASE_URL=${LLM_BASE_URL:-https://dashscope.aliyuncs.com/compatible-mode/v1}
-      - LLM_MODEL_NAME=${LLM_MODEL_NAME:-Qwen-Turbo-2025-04-28}
-      - LLM_TEMPERATURE=${LLM_TEMPERATURE:-0.3}
+      - LLM_BASE_URL=${LLM_BASE_URL:-}
+      - LLM_MODEL_NAME=${LLM_MODEL_NAME:-}
+      - LLM_TEMPERATURE=${LLM_TEMPERATURE:-}
       - SESSION_MAX_COUNT=${SESSION_MAX_COUNT:-50}
       - SESSION_IDLE_TIMEOUT_MS=${SESSION_IDLE_TIMEOUT_MS:-1800000}
       - CORS_ORIGINS=${CORS_ORIGINS:-http://localhost:5173,http://localhost:3000,http://localhost/wealth-advisor}
+    volumes:
+      # 挂载 .env 供容器内启动时解析（对应容器内 /app/.env，dist/config.js 向上查找命中）
+      - ./.env:/app/.env:ro
     depends_on:
       backend:
         condition: service_healthy

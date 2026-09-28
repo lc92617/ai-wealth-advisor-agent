@@ -15,6 +15,7 @@
   OB_PASSWORD   数据库密码
   OB_DATABASE   目标库名（不存在时首次连接自动创建，默认 wealth_advisor）
 """
+import json
 import logging
 import queue
 import threading
@@ -252,6 +253,47 @@ _SCHEMA_STATEMENTS: List[str] = [
         created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
         updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
         PRIMARY KEY (trade_date)
+    ) DEFAULT CHARSET=utf8mb4
+    """,
+    # 智能体集成注册表（agent-server 动态工具来源：HTTP 工具 / MCP Server）
+    """
+    CREATE TABLE IF NOT EXISTS agent_integrations (
+        id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+        name VARCHAR(64) NOT NULL,
+        type VARCHAR(16) NOT NULL,
+        label VARCHAR(100) NOT NULL DEFAULT '',
+        description TEXT NULL,
+        enabled TINYINT NOT NULL DEFAULT 1,
+        config LONGTEXT NOT NULL,
+        tool_count INT NOT NULL DEFAULT 0,
+        last_tested_at DATETIME NULL,
+        last_test_status VARCHAR(16) NULL,
+        last_test_message VARCHAR(500) NULL,
+        created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        PRIMARY KEY (id),
+        UNIQUE KEY uk_integration_name (name),
+        CONSTRAINT chk_integration_type CHECK (type IN ('http', 'mcp'))
+    ) DEFAULT CHARSET=utf8mb4
+    """,
+    # 统一埋点事件表（前端上报，如报告页点击/关闭；身份提供方无关）
+    """
+    CREATE TABLE IF NOT EXISTS track_events (
+        id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+        event_type VARCHAR(32) NOT NULL,
+        event_key VARCHAR(64) NOT NULL DEFAULT '',
+        provider VARCHAR(32) NOT NULL DEFAULT '',
+        user_id VARCHAR(64) NULL,
+        user_name VARCHAR(128) NULL,
+        session_id VARCHAR(64) NULL,
+        ip VARCHAR(45) NULL,
+        user_agent VARCHAR(512) NULL,
+        extra LONGTEXT NULL,
+        created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        PRIMARY KEY (id),
+        KEY idx_te_type_key (event_type, event_key),
+        KEY idx_te_user (provider, user_id),
+        KEY idx_te_created (created_at)
     ) DEFAULT CHARSET=utf8mb4
     """,
 ]
@@ -775,11 +817,413 @@ def list_fear_greed_daily(limit: int = 60) -> List[Dict[str, Any]]:
         release_connection(conn)
 
 
+# ========== 统一埋点事件 ==========
+
+def insert_track_event(
+    event_type: str,
+    event_key: str = "",
+    provider: Optional[str] = None,
+    user_id: Optional[str] = None,
+    user_name: Optional[str] = None,
+    session_id: Optional[str] = None,
+    ip: Optional[str] = None,
+    user_agent: Optional[str] = None,
+    extra: Optional[Dict[str, Any]] = None,
+) -> int:
+    """
+    写入一条埋点事件，返回事件 ID。
+
+    :param event_type: 事件类型（如 report_view / report_close）
+    :param event_key: 业务键（如交易日 trade_date、报告 ID）
+    :param provider: 身份提供方（如 wework / custom），空=匿名
+    :param user_id: 提供方内用户唯一标识（OAuth code 换取或前端直接上报）
+    :param user_name: 用户展示名（可选）
+    :param session_id: 前端会话 ID（同一用户多次打开页面共享）
+    :param ip / user_agent: 客户端信息
+    :param extra: 附加数据（JSON 序列化存储，如停留时长）
+    """
+    conn = _acquire()
+    try:
+        extra_json = json.dumps(extra, ensure_ascii=False) if extra else None
+        return _execute_lastid(
+            conn,
+            "INSERT INTO track_events (event_type, event_key, provider, user_id, user_name, "
+            "session_id, ip, user_agent, extra) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+            (event_type, event_key, provider or "", user_id, user_name,
+             session_id, ip, user_agent, extra_json),
+        )
+    finally:
+        release_connection(conn)
+
+
+def get_track_events(
+    event_type: Optional[str] = None,
+    event_key: Optional[str] = None,
+    provider: Optional[str] = None,
+    limit: int = 100,
+    offset: int = 0,
+) -> List[Dict[str, Any]]:
+    """查询埋点事件列表（按 ID 倒序，支持按事件类型/业务键/身份提供方过滤，extra 反序列化为 dict）"""
+    conn = _acquire()
+    try:
+        where, params = [], []
+        if event_type:
+            where.append("event_type=%s")
+            params.append(event_type)
+        if event_key:
+            where.append("event_key=%s")
+            params.append(event_key)
+        if provider:
+            where.append("provider=%s")
+            params.append(provider)
+        where_sql = (" WHERE " + " AND ".join(where)) if where else ""
+        params.extend([limit, offset])
+        rows = _fetch_all(
+            conn,
+            f"SELECT * FROM track_events{where_sql} ORDER BY id DESC LIMIT %s OFFSET %s",
+            tuple(params),
+        )
+        for r in rows:
+            if r.get("extra"):
+                try:
+                    r["extra"] = json.loads(r["extra"])
+                except (TypeError, ValueError):
+                    pass
+        return rows
+    finally:
+        release_connection(conn)
+
+
+def get_track_stats(
+    event_type: str,
+    event_key: Optional[str] = None,
+    provider: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    统计指定事件的 PV / UV。
+    UV 按 (provider, user_id) 组合键去重，匿名事件按 ip、再按 session_id 兜底。
+    """
+    conn = _acquire()
+    try:
+        where, params = ["event_type=%s"], [event_type]
+        if event_key:
+            where.append("event_key=%s")
+            params.append(event_key)
+        if provider:
+            where.append("provider=%s")
+            params.append(provider)
+        row = _fetch_one(
+            conn,
+            "SELECT COUNT(*) AS pv, "
+            "COUNT(DISTINCT COALESCE("
+            "  CASE WHEN user_id IS NOT NULL AND user_id != '' THEN CONCAT_WS(':', provider, user_id) END, "
+            "  ip, session_id)) AS uv "
+            "FROM track_events WHERE " + " AND ".join(where),
+            tuple(params),
+        )
+        return row or {"pv": 0, "uv": 0}
+    finally:
+        release_connection(conn)
+
+
+def _migrate_track_events():
+    """
+    track_events 结构迁移（幂等）：v1 的企微专用列 wework_userid/wework_openid
+    迁移为通用列 provider/user_id/user_name。表不存在或已是新结构时跳过。
+    """
+    conn = _acquire()
+    try:
+        try:
+            row = _fetch_one(conn, "SHOW COLUMNS FROM track_events LIKE 'wework_userid'")
+        except Exception:
+            return  # 表尚未创建，走新建 DDL 即可
+        if not row:
+            return  # 已是新结构
+        with conn.cursor() as cur:
+            cur.execute("ALTER TABLE track_events CHANGE COLUMN wework_userid user_id VARCHAR(64) NULL")
+            cur.execute(
+                "ALTER TABLE track_events "
+                "ADD COLUMN provider VARCHAR(32) NOT NULL DEFAULT 'wework' AFTER event_key, "
+                "ADD COLUMN user_name VARCHAR(128) NULL AFTER user_id"
+            )
+            cur.execute("UPDATE track_events SET user_id = wework_openid WHERE user_id IS NULL")
+            cur.execute("ALTER TABLE track_events DROP COLUMN wework_openid")
+        logger.info("track_events 已迁移为通用埋点结构（provider/user_id/user_name）")
+    finally:
+        release_connection(conn)
+
+
+# ========== 智能体集成注册表（agent-server 动态工具来源） ==========
+
+# 集成列表默认查询列（config 为 JSON 字符串，读取时反序列化）
+_INTEGRATION_COLUMNS = (
+    "id, name, type, label, description, enabled, config, tool_count, "
+    "last_tested_at, last_test_status, last_test_message, created_at, updated_at"
+)
+
+
+def _decode_integration_row(row: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """将 agent_integrations 行的 config JSON 字符串反序列化为 dict"""
+    if not row:
+        return None
+    if row.get("config"):
+        try:
+            row["config"] = json.loads(row["config"])
+        except (TypeError, ValueError):
+            row["config"] = {}
+    else:
+        row["config"] = {}
+    return row
+
+
+def list_integrations(enabled_only: bool = False) -> List[Dict[str, Any]]:
+    """获取集成列表（config 反序列化为 dict）"""
+    conn = _acquire()
+    try:
+        where = " WHERE enabled=1" if enabled_only else ""
+        rows = _fetch_all(
+            conn,
+            f"SELECT {_INTEGRATION_COLUMNS} FROM agent_integrations{where} "
+            "ORDER BY type ASC, name ASC",
+        )
+        return [r for r in (_decode_integration_row(r) for r in rows) if r]
+    finally:
+        release_connection(conn)
+
+
+def get_integration(name: str) -> Optional[Dict[str, Any]]:
+    """按名称获取单个集成"""
+    conn = _acquire()
+    try:
+        row = _fetch_one(
+            conn,
+            f"SELECT {_INTEGRATION_COLUMNS} FROM agent_integrations WHERE name=%s",
+            (name,),
+        )
+        return _decode_integration_row(row)
+    finally:
+        release_connection(conn)
+
+
+def create_integration(integration: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """
+    创建集成。name 唯一，冲突返回 None。
+    :param integration: name/type/label/description/enabled/config（dict，内部 JSON 序列化）
+    """
+    conn = _acquire()
+    try:
+        _execute(
+            conn,
+            "INSERT INTO agent_integrations (name, type, label, description, enabled, config) "
+            "VALUES (%s,%s,%s,%s,%s,%s)",
+            (
+                integration["name"], integration["type"],
+                integration.get("label", "") or "",
+                integration.get("description") or None,
+                1 if integration.get("enabled", True) else 0,
+                json.dumps(integration.get("config") or {}, ensure_ascii=False),
+            ),
+        )
+        return get_integration(integration["name"])
+    except pymysql.err.IntegrityError:
+        logger.warning("集成名称已存在: %s", integration["name"])
+        return None
+    finally:
+        release_connection(conn)
+
+
+def update_integration(name: str, integration: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """更新集成（按 name 定位；type 不可变更）"""
+    conn = _acquire()
+    try:
+        affected = _execute(
+            conn,
+            "UPDATE agent_integrations SET label=%s, description=%s, enabled=%s, config=%s, "
+            "tool_count=0, last_tested_at=NULL, last_test_status=NULL, last_test_message=NULL, "
+            "updated_at=NOW() WHERE name=%s",
+            (
+                integration.get("label", "") or "",
+                integration.get("description") or None,
+                1 if integration.get("enabled", True) else 0,
+                json.dumps(integration.get("config") or {}, ensure_ascii=False),
+                name,
+            ),
+        )
+        if affected == 0:
+            return None
+        return get_integration(name)
+    finally:
+        release_connection(conn)
+
+
+def set_integration_enabled(name: str, enabled: bool) -> bool:
+    """快速启停集成（不清除测试状态）"""
+    conn = _acquire()
+    try:
+        return _execute(
+            conn,
+            "UPDATE agent_integrations SET enabled=%s, updated_at=NOW() WHERE name=%s",
+            (1 if enabled else 0, name),
+        ) > 0
+    finally:
+        release_connection(conn)
+
+
+def delete_integration(name: str) -> bool:
+    """删除集成"""
+    conn = _acquire()
+    try:
+        return _execute(conn, "DELETE FROM agent_integrations WHERE name=%s", (name,)) > 0
+    finally:
+        release_connection(conn)
+
+
+def update_integration_test_result(
+    name: str, status: str, message: str = "", tool_count: int = 0
+) -> bool:
+    """回写集成测试连接结果（agent-server 测试完成后调用）"""
+    conn = _acquire()
+    try:
+        return _execute(
+            conn,
+            "UPDATE agent_integrations SET last_tested_at=NOW(), last_test_status=%s, "
+            "last_test_message=%s, tool_count=%s, updated_at=NOW() WHERE name=%s",
+            (status, message[:500] if message else None, tool_count, name),
+        ) > 0
+    finally:
+        release_connection(conn)
+
+
+# 默认种子集成：与 agent-server 原内置 5 个 HTTP 工具一一对应（表为空时插入）
+_DEFAULT_INTEGRATIONS: List[Dict[str, Any]] = [
+    {
+        "name": "fund_qa",
+        "type": "http",
+        "label": "基金规则问答",
+        "description": "私募基金运作指引问答：合规规则、监管规定、募集设立、信息披露、投资范围、费用结构、退出清算等。输入用户关于私募基金的问题，返回权威解答。",
+        "enabled": True,
+        "config": {
+            "endpoint": "/api/v1/fund-qa",
+            "method": "POST",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "用户关于私募基金的问题"},
+                },
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "name": "research",
+        "type": "http",
+        "label": "投研分析",
+        "description": "深度投研分析：行业研究、投资报告生成、策略分析。五阶段流程（感知→建模→推理→决策→报告），耗时较长（10-25秒），适合需要深度分析的场景。",
+        "enabled": True,
+        "config": {
+            "endpoint": "/api/v1/research",
+            "method": "POST",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "topic": {"type": "string", "description": "研究主题，如\"新能源汽车行业投资机会\""},
+                    "industry": {"type": "string", "description": "行业焦点，如\"电动汽车制造\"（可选）"},
+                    "horizon": {"type": "string", "description": "投资时间范围：短期/中期/长期，默认中期（可选）"},
+                },
+                "required": ["topic"],
+            },
+            "defaults": {"industry": "综合", "horizon": "中期"},
+        },
+    },
+    {
+        "name": "wealth_advisor",
+        "type": "http",
+        "label": "财富顾问",
+        "description": "财富顾问：投资规划、组合调整建议、个性化财富管理咨询。支持多轮对话上下文。",
+        "enabled": True,
+        "config": {
+            "endpoint": "/api/v1/wealth-advisor",
+            "method": "POST",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "用户的财富管理咨询问题"},
+                    "customer_id": {"type": "string", "description": "客户画像ID，默认 customer1（平衡型）（可选）"},
+                },
+                "required": ["query"],
+            },
+            "defaults": {"customer_id": "customer1"},
+        },
+    },
+    {
+        "name": "wealth_kb",
+        "type": "http",
+        "label": "财富知识库",
+        "description": "财富知识库检索：金融概念解释、产品知识、百科式问答（ETF、基金类型、投资策略等）。",
+        "enabled": True,
+        "config": {
+            "endpoint": "/api/v1/wealth-kb",
+            "method": "POST",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "要检索的金融概念或知识问题"},
+                },
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "name": "finance_data",
+        "type": "http",
+        "label": "金融数据",
+        "description": "实时金融数据查询：股票行情、指数、财务指标（市盈率/ROE等）、宏观指标（GDP/CPI/利率）、最新资讯。任何涉及具体数据的问题都应先调用此工具。",
+        "enabled": True,
+        "config": {
+            "endpoint": "/api/v1/finance-data",
+            "method": "POST",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "数据查询请求，如\"上证指数最新行情\"、\"贵州茅台市盈率\""},
+                },
+                "required": ["query"],
+            },
+        },
+    },
+]
+
+
+def _insert_default_integrations():
+    """插入默认集成（仅在 agent_integrations 表为空时执行）"""
+    conn = _acquire()
+    try:
+        row = _fetch_one(conn, "SELECT COUNT(*) AS cnt FROM agent_integrations")
+        if row and row.get("cnt", 0) > 0:
+            return
+        for item in _DEFAULT_INTEGRATIONS:
+            _execute(
+                conn,
+                "INSERT INTO agent_integrations (name, type, label, description, enabled, config) "
+                "VALUES (%s,%s,%s,%s,%s,%s)",
+                (
+                    item["name"], item["type"], item["label"], item["description"],
+                    1 if item["enabled"] else 0,
+                    json.dumps(item["config"], ensure_ascii=False),
+                ),
+            )
+        logger.info("默认智能体集成已插入（%d 个 HTTP 工具）", len(_DEFAULT_INTEGRATIONS))
+    finally:
+        release_connection(conn)
+
+
 # ========== 连接池初始化与启动时自动初始化 ==========
 
 # 启动时自动初始化（失败仅告警，不影响进程启动；连接池会在后续调用时按需创建连接）
 try:
     init_db()
+    _migrate_track_events()
     _insert_default_profiles()
+    _insert_default_integrations()
 except Exception as e:
     logger.warning("OceanBase 自动初始化失败: %s（请检查 OB_HOST/OB_PORT/OB_USER/OB_PASSWORD/OB_DATABASE 配置）", e)

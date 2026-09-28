@@ -14,7 +14,6 @@
  */
 
 import type { AgentSessionEvent } from '@earendil-works/pi-coding-agent';
-import { TOOL_LABELS } from './tools/index.js';
 
 /** 发送给前端的 SSE 事件（JSON 序列化） */
 export type AgentSseEvent =
@@ -71,12 +70,21 @@ function extractPreview(result: unknown): string {
  *
  * 每个请求一个实例（跟踪当前 assistant 消息的已发送文本长度，
  * message_update 携带累积消息，通过 diff 提取增量）。
+ *
+ * @param toolLabels 该会话的工具名 → 中文标签映射（动态工具集，随会话创建时生成）
  */
 export class PiEventConverter {
   /** 当前 assistant 消息已发送的文本长度 */
   private sentTextLen = 0;
   /** done 事件是否已发出 */
   private doneSent = false;
+
+  constructor(private readonly toolLabels: Record<string, string> = {}) {}
+
+  /** 工具名 → 展示标签（未注册时回退为工具名本身） */
+  private labelOf(toolName: string): string {
+    return this.toolLabels[toolName] ?? toolName;
+  }
 
   /** 转换一个 pi 事件为零或多个 SSE 事件 */
   convert(event: AgentSessionEvent): AgentSseEvent[] {
@@ -127,7 +135,7 @@ export class PiEventConverter {
             event: 'tool_use',
             tool_call_id: event.toolCallId,
             name: event.toolName,
-            label: TOOL_LABELS[event.toolName] ?? event.toolName,
+            label: this.labelOf(event.toolName),
             args: (event.args ?? {}) as Record<string, unknown>,
           },
         ];
@@ -139,7 +147,7 @@ export class PiEventConverter {
             event: 'tool_result',
             tool_call_id: event.toolCallId,
             name: event.toolName,
-            label: TOOL_LABELS[event.toolName] ?? event.toolName,
+            label: this.labelOf(event.toolName),
             is_error: Boolean(event.isError),
             preview: extractPreview(event.result),
           },

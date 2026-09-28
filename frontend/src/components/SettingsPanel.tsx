@@ -1,6 +1,7 @@
 import { useState } from 'react'
-import { X, Key, Zap, Moon, Sun, Keyboard } from 'lucide-react'
+import { X, Key, Zap, Moon, Sun, Keyboard, Plug } from 'lucide-react'
 import { useChatStore } from '../store'
+import IntegrationsPanel from './IntegrationsPanel'
 
 interface Props {
   isOpen: boolean
@@ -9,12 +10,13 @@ interface Props {
 
 /**
  * 设置面板组件
- * 管理API Key、主题、快捷键提示等
+ * 管理API Key、主题、快捷键提示、智能体集成等
  */
 export default function SettingsPanel({ isOpen, onClose }: Props) {
   const { apiKey, setApiKey, theme, toggleTheme } = useChatStore()
   const [keyInput, setKeyInput] = useState(apiKey)
   const [saved, setSaved] = useState(false)
+  const [integrationsOpen, setIntegrationsOpen] = useState(false)
 
   if (!isOpen) return null
 
@@ -116,6 +118,24 @@ export default function SettingsPanel({ isOpen, onClose }: Props) {
             </div>
           </div>
 
+          {/* 智能体集成管理入口 */}
+          <div>
+            <div className="flex items-center gap-1.5 mb-2">
+              <Plug className="h-3.5 w-3.5 text-text-muted" />
+              <span className="text-xs font-medium text-text-secondary">智能体集成</span>
+            </div>
+            <button
+              onClick={() => setIntegrationsOpen(true)}
+              className="w-full flex items-center justify-between rounded-lg border border-border px-3 py-2.5 text-xs text-text-secondary hover:border-accent/30 hover:text-text-primary transition-colors"
+            >
+              <span>管理 Agent 工具集成（HTTP 工具 / MCP Server）</span>
+              <span className="text-text-muted">›</span>
+            </button>
+            <p className="mt-1.5 text-[10px] text-text-muted">
+              配置变更对新会话立即生效，无需重启服务
+            </p>
+          </div>
+
           {/* 键盘快捷键 */}
           <div>
             <div className="flex items-center gap-1.5 mb-2">
@@ -135,6 +155,9 @@ export default function SettingsPanel({ isOpen, onClose }: Props) {
           </div>
         </div>
       </div>
+
+      {/* 智能体集成管理面板（独立大窗口） */}
+      <IntegrationsPanel isOpen={integrationsOpen} onClose={() => setIntegrationsOpen(false)} />
     </div>
   )
 }

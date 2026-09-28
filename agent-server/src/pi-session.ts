@@ -18,27 +18,35 @@ import {
   type AgentSession,
 } from '@earendil-works/pi-coding-agent';
 import { config } from './config.js';
-import { buildTools, TOOL_NAMES, type AuthHeaderGetter } from './tools/index.js';
+import type { AuthHeaderGetter } from './tools/index.js';
+import { buildToolsFromIntegrations, type BuiltTools } from './integrations.js';
 
 /** 自定义 provider 标识（models.json 中注册） */
 const PROVIDER_ID = 'wealth-llm';
 
-/** 系统提示词：中文财富领域通用 Agent */
-const SYSTEM_PROMPT = `你是一位专业的中文财富管理 AI 助手，服务于金融从业者、投资分析师与个人投资者。
+/** 系统提示词模板：中文财富领域通用 Agent（工具清单部分动态生成） */
+function buildSystemPrompt(toolDescriptions: string[], warnings: string[]): string {
+  const toolsSection =
+    toolDescriptions.length > 0
+      ? toolDescriptions.join('\n')
+      : '（当前未配置任何工具，请基于自身知识回答，并明确说明无法获取实时数据）';
+
+  const warningSection =
+    warnings.length > 0
+      ? `\n## 注意\n以下集成当前不可用，相关能力暂缺，请勿声称已调用：\n${warnings.map((w) => `- ${w}`).join('\n')}\n`
+      : '';
+
+  return `你是一位专业的中文财富管理 AI 助手，服务于金融从业者、投资分析师与个人投资者。
 
 ## 你的能力
 你可以调用以下工具来回答用户问题，请根据问题性质自主选择：
 
-- **fund_qa**：私募基金运作指引问答（合规规则、监管规定、募集设立、信息披露等）。涉及私募基金规则/合规问题时优先使用。
-- **research**：深度投研分析（行业研究、投资报告、策略分析）。用户需要深入分析某个行业或主题的投资机会时使用，耗时较长（10-25秒）。
-- **wealth_advisor**：财富顾问（投资规划、组合调整、个性化建议）。涉及个人投资规划、组合配置建议时使用。
-- **wealth_kb**：财富知识库检索（金融概念、产品知识、百科式问答）。解释金融概念/产品时优先使用。
-- **finance_data**：实时金融数据查询（行情、财务指标、宏观指标、资讯）。任何涉及具体数据（股价、指数、市盈率、GDP 等）的问题必须先调用此工具获取真实数据。
-
+${toolsSection}
+${warningSection}
 ## 工作准则
-1. **数据优先**：涉及具体数字/行情/最新动态时，必须先调用 finance_data 获取真实数据，严禁编造数据。
-2. **工具组合**：复杂问题可组合多个工具，例如"分析新能源行业并给出配置建议"= research + finance_data。
-3. **简洁高效**：简单概念解释直接调用 wealth_kb 或直接回答，不必过度使用工具。
+1. **数据优先**：涉及具体数字/行情/最新动态时，必须先调用提供实时数据的工具获取真实数据，严禁编造数据。
+2. **工具组合**：复杂问题可组合多个工具，例如"分析新能源行业并给出配置建议"可组合深度分析与实时数据两类工具。
+3. **简洁高效**：简单概念解释优先使用知识检索类工具或直接回答，不必过度使用工具。
 4. **专业表达**：使用专业但易懂的中文，金融术语首次出现时给出简要解释。
 5. **风险提示**：涉及投资建议时，客观呈现依据与风险，不承诺收益。
 6. **诚实边界**：工具返回错误或无数据时，明确告知用户，不要虚构内容。
@@ -47,6 +55,7 @@ const SYSTEM_PROMPT = `你是一位专业的中文财富管理 AI 助手，服�
 - 使用 Markdown 格式组织回答（标题、列表、表格）
 - 数据类回答注明数据来源与时间
 - 长度与问题复杂度匹配：简单问题简洁回答，深度分析给出结构化报告`;
+}
 
 /** 单例：进程级 ModelRuntime（所有会话共享） */
 let modelRuntime: ModelRuntime | null = null;
@@ -126,20 +135,28 @@ export async function resolveModel() {
 /**
  * 创建一个新的 pi Agent 会话
  *
+ * 工具集从集成注册中心动态构建（HTTP 工具 + MCP 工具），
+ * 系统提示词按当前启用的工具动态生成。
+ *
  * @param getAuthHeader 认证头获取函数（每次工具执行时调用，支持 JWT 刷新）
- * @returns pi AgentSession
+ * @returns pi AgentSession 与该会话的工具元信息（label 映射等）
  */
 export async function createWealthAgentSession(
   getAuthHeader: AuthHeaderGetter,
-): Promise<AgentSession> {
+): Promise<{ session: AgentSession; built: BuiltTools }> {
   const runtime = await getModelRuntime();
   const model = await resolveModel();
+
+  // 动态构建工具集（HTTP 集成 + MCP 集成；MCP 连接失败记入 warnings 不阻断）
+  // 必须先于 loader 创建：系统提示词按当前启用的工具动态生成
+  const built = await buildToolsFromIntegrations(getAuthHeader);
+  const systemPrompt = buildSystemPrompt(built.toolDescriptions, built.warnings);
 
   const cwd = process.cwd();
   const loader = new DefaultResourceLoader({
     cwd,
     agentDir: agentDir ?? cwd,
-    systemPromptOverride: () => SYSTEM_PROMPT,
+    systemPromptOverride: () => systemPrompt,
     // 完全替换提示词时必须清空追加内容，避免加载 ~/.pi 下的 APPEND_SYSTEM.md
     appendSystemPromptOverride: () => [],
     // Web 服务场景：禁用扩展/技能/模板/主题/项目上下文文件（AGENTS.md 等）加载
@@ -151,8 +168,6 @@ export async function createWealthAgentSession(
   });
   await loader.reload();
 
-  const tools = buildTools(getAuthHeader);
-
   const { session } = await createAgentSession({
     cwd,
     agentDir: agentDir ?? cwd,
@@ -160,11 +175,11 @@ export async function createWealthAgentSession(
     thinkingLevel: 'off',
     modelRuntime: runtime,
     resourceLoader: loader,
-    // 安全白名单：仅启用自定义工具，禁用全部内置编码工具（bash/edit/write/read 等）
-    tools: TOOL_NAMES,
-    customTools: tools,
+    // 安全白名单：仅启用动态构建的自定义工具，禁用全部内置编码工具（bash/edit/write/read 等）
+    tools: built.toolNames,
+    customTools: built.tools,
     sessionManager: SessionManager.inMemory(),
   });
 
-  return session;
+  return { session, built };
 }

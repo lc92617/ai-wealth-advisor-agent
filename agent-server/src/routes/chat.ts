@@ -86,7 +86,7 @@ export function createAgentRouter(pool: SessionPool): Router {
     // 首个事件：会话确认（前端持久化 session_id 用于后续多轮）
     write(encodeSse({ event: 'session', session_id: entry.sessionId }));
 
-    const converter = new PiEventConverter();
+    const converter = new PiEventConverter(entry.toolLabels);
     const unsubscribe = entry.session.subscribe((ev) => {
       for (const sse of converter.convert(ev)) {
         write(encodeSse(sse));

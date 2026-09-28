@@ -1,4 +1,5 @@
 import { Loader2 } from 'lucide-react'
+import { parseThink } from '../utils/think'
 
 interface Props {
   /** 已「打出」的文本 */
@@ -11,9 +12,11 @@ interface Props {
  * 流式输出气泡：支持「思考中」占位与逐字打字机效果。
  * 打字阶段使用纯文本渲染（避免未闭合 Markdown 造成闪烁），
  * 播放完成后由外层提交完整消息并交由 MessageBubble 渲染。
+ * 推理模型的  块在打字阶段即被隐藏：思考中显示占位，闭合后仅打出正文。
  */
 export default function TypewriterBubble({ text, typing }: Props) {
-  const thinking = !text
+  const { body, thinkingStreaming } = parseThink(text)
+  const thinking = !text || thinkingStreaming
   return (
     <div className="message-animate flex justify-start">
       <div className="glass-card max-w-[85%] rounded-2xl px-4 py-3 text-sm leading-relaxed text-text-primary">
@@ -33,7 +36,7 @@ export default function TypewriterBubble({ text, typing }: Props) {
           </div>
         ) : (
           <div className="whitespace-pre-wrap break-words">
-            {text}
+            {body}
             <span className="typewriter-caret" aria-hidden="true" />
           </div>
         )}

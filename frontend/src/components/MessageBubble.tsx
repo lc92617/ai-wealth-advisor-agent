@@ -1,14 +1,51 @@
 import { useState } from 'react'
-import { Copy, Check, Download, RotateCcw, ThumbsUp, ThumbsDown } from 'lucide-react'
+import { Copy, Check, Download, RotateCcw, ThumbsUp, ThumbsDown, ChevronDown, ChevronUp, Loader2, Brain } from 'lucide-react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import { useChatStore, type Message } from '../store'
 import ToolCallCard from './ToolCallCard'
+import { parseThink } from '../utils/think'
 
 interface Props {
   message: Message
   onRegenerate?: () => void
   showRegenerate?: boolean
+}
+
+/** 思考过程折叠面板：默认收起，点击标题展开/收起 */
+function ThinkingPanel({ text, streaming }: { text: string; streaming: boolean }) {
+  const [expanded, setExpanded] = useState(false)
+  return (
+    <div className="mb-3 overflow-hidden rounded-xl border border-border-light bg-bg-secondary/60">
+      <button
+        type="button"
+        onClick={() => setExpanded((v) => !v)}
+        className="flex w-full cursor-pointer items-center gap-2.5 px-3 py-2 text-left transition-colors hover:bg-bg-tertiary/60"
+      >
+        <Brain className="h-3.5 w-3.5 shrink-0 text-accent" />
+        <span className="min-w-0 flex-1 truncate text-xs font-medium text-text-secondary">
+          {streaming ? '正在思考…' : '思考过程'}
+        </span>
+        {streaming ? (
+          <Loader2 className="h-3 w-3 shrink-0 animate-spin text-accent" />
+        ) : (
+          <span className="shrink-0 text-[10px] text-text-muted">{text.length} 字</span>
+        )}
+        {expanded ? (
+          <ChevronUp className="h-3.5 w-3.5 shrink-0 text-text-muted" />
+        ) : (
+          <ChevronDown className="h-3.5 w-3.5 shrink-0 text-text-muted" />
+        )}
+      </button>
+      {expanded && (
+        <div className="border-t border-border-light px-3 py-2">
+          <pre className="max-h-60 overflow-y-auto whitespace-pre-wrap break-words font-mono text-[11px] leading-relaxed text-text-muted">
+            {text}
+          </pre>
+        </div>
+      )}
+    </div>
+  )
 }
 
 export default function MessageBubble({ message, onRegenerate, showRegenerate }: Props) {
@@ -17,15 +54,20 @@ export default function MessageBubble({ message, onRegenerate, showRegenerate }:
   const setMessageFeedback = useChatStore((s) => s.setMessageFeedback)
   const addToast = useChatStore((s) => s.addToast)
 
+  // 拆分思考过程与正文（推理模型的  块默认折叠展示）
+  const { thinking, body, thinkingStreaming } = parseThink(message.content)
+  // 复制/导出仅针对正文（不含思考过程）
+  const displayContent = isUser ? message.content : body
+
   const handleCopy = async () => {
-    await navigator.clipboard.writeText(message.content)
+    await navigator.clipboard.writeText(displayContent)
     setCopied(true)
     setTimeout(() => setCopied(false), 2000)
     addToast({ type: 'success', message: '已复制到剪贴板', duration: 2000 })
   }
 
   const handleExport = () => {
-    const blob = new Blob([message.content], { type: 'text/markdown;charset=utf-8' })
+    const blob = new Blob([displayContent], { type: 'text/markdown;charset=utf-8' })
     const url = URL.createObjectURL(blob)
     const a = document.createElement('a')
     a.href = url
@@ -43,7 +85,7 @@ export default function MessageBubble({ message, onRegenerate, showRegenerate }:
     }
   }
 
-  const isLongReport = !isUser && message.content.length > 500
+  const isLongReport = !isUser && displayContent.length > 500
   const genTime = new Date(message.timestamp).toLocaleString('zh-CN', {
     month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit',
   })
@@ -70,6 +112,8 @@ export default function MessageBubble({ message, onRegenerate, showRegenerate }:
             message.content
           ) : (
             <>
+              {/* 思考过程（默认收起，点击展开） */}
+              {thinking && <ThinkingPanel text={thinking} streaming={thinkingStreaming} />}
               {/* 智能体工具调用卡片（按调用顺序展示） */}
               {message.toolCalls && message.toolCalls.length > 0 && (
                 <div className="mb-3 space-y-1.5">
@@ -79,7 +123,7 @@ export default function MessageBubble({ message, onRegenerate, showRegenerate }:
                 </div>
               )}
               <ReactMarkdown remarkPlugins={[remarkGfm]}>
-                {message.content}
+                {body}
               </ReactMarkdown>
             </>
           )}

@@ -54,6 +54,7 @@ URL_GET_TOKEN = f"{WEWORK_API_BASE}/gettoken"
 URL_SEND_MSG = f"{WEWORK_API_BASE}/message/send"
 URL_MEDIA_UPLOAD = f"{WEWORK_API_BASE}/media/upload"
 URL_MEDIA_UPLOAD_IMG = f"{WEWORK_API_BASE}/media/uploadimg"  # 仅图文消息正文内使用
+URL_AUTH_GET_USERINFO = f"{WEWORK_API_BASE}/auth/getuserinfo"  # 网页授权 code 换用户身份
 
 # access_token 失效错误码（获取新 token 后重试一次）
 _TOKEN_EXPIRED_CODES = {40014, 42001}
@@ -278,6 +279,31 @@ class WeworkClient:
         )
         data = self._post(URL_SEND_MSG, payload)
         logger.info("[WeWork] 发送成功 | msgtype=%s | resp=%s", msgtype, data)
+        return data
+
+    # ------------------------------------------------------------------
+    # 网页授权（OAuth2 code 换用户身份，用于报告页埋点等场景）
+    # ------------------------------------------------------------------
+    def get_userinfo_by_code(self, code: str) -> Dict[str, Any]:
+        """
+        用网页授权 code 换取用户身份（企业成员返回 userid，非企业成员返回 openid）。
+        code 一次性且 5 分钟内有效，换取失败抛 WeworkError。
+
+        :param code: 企微 OAuth2 静默授权回跳携带的 code
+        :return: {"userid": "..."} 或 {"openid": "..."}（含原始响应字段）
+        :raises WeworkError: code 无效/过期或接口调用失败
+        """
+        token = self.get_access_token()
+        resp = requests.get(
+            URL_AUTH_GET_USERINFO,
+            params={"access_token": token, "code": code},
+            timeout=self._timeout,
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        if data.get("errcode") not in (0, None):
+            logger.warning("[WeWork] code 换取用户信息失败: %s", data)
+            raise WeworkError(data["errcode"], data.get("errmsg", ""))
         return data
 
     # ------------------------------------------------------------------

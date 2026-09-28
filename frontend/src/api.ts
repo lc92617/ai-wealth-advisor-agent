@@ -611,6 +611,145 @@ export async function stopAgentChat(sessionId: string, apiKey?: string): Promise
   })
 }
 
+/* ========== 智能体集成注册中心（后端 agent_integrations 表统一管理） ========== */
+
+/** 集成条目（后端返回） */
+export interface AgentIntegration {
+  name: string
+  type: 'http' | 'mcp'
+  label: string
+  description: string | null
+  enabled: boolean
+  config: Record<string, unknown>
+  tool_count: number
+  last_tested_at: string | null
+  last_test_status: string | null
+  last_test_message: string | null
+  created_at: string
+  updated_at: string
+}
+
+/** 创建/更新集成载荷 */
+export interface IntegrationUpsertPayload {
+  name: string
+  type: 'http' | 'mcp'
+  label: string
+  description?: string | null
+  enabled: boolean
+  config: Record<string, unknown>
+}
+
+/** MCP 连接测试结果（agent-server 返回） */
+export interface IntegrationTestResult {
+  ok: boolean
+  toolCount: number
+  tools: { name: string; description?: string }[]
+  error?: string
+}
+
+async function integrationRequest<T>(
+  path: string,
+  options: RequestInit = {},
+  apiKey?: string,
+): Promise<T> {
+  const res = await fetchWithTimeout(`${API_BASE}/integrations${path}`, {
+    ...options,
+    headers: getHeaders(apiKey),
+  })
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: `HTTP ${res.status}` }))
+    throw new Error(err.detail || `HTTP ${res.status}`)
+  }
+  return res.json()
+}
+
+/** 集成列表 */
+export async function listIntegrations(apiKey?: string): Promise<AgentIntegration[]> {
+  return integrationRequest<AgentIntegration[]>('', {}, apiKey)
+}
+
+/** 创建集成 */
+export async function createIntegration(
+  payload: IntegrationUpsertPayload,
+  apiKey?: string,
+): Promise<AgentIntegration> {
+  return integrationRequest<AgentIntegration>('', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  }, apiKey)
+}
+
+/** 更新集成（配置变更会清除测试状态，新会话生效） */
+export async function updateIntegration(
+  name: string,
+  payload: IntegrationUpsertPayload,
+  apiKey?: string,
+): Promise<AgentIntegration> {
+  return integrationRequest<AgentIntegration>(`/${encodeURIComponent(name)}`, {
+    method: 'PUT',
+    body: JSON.stringify(payload),
+  }, apiKey)
+}
+
+/** 快速启停集成（新会话生效） */
+export async function toggleIntegration(
+  name: string,
+  enabled: boolean,
+  apiKey?: string,
+): Promise<void> {
+  await integrationRequest(
+    `/${encodeURIComponent(name)}/enabled?enabled=${enabled}`,
+    { method: 'PATCH' },
+    apiKey,
+  )
+}
+
+/** 删除集成 */
+export async function deleteIntegration(name: string, apiKey?: string): Promise<void> {
+  await integrationRequest(`/${encodeURIComponent(name)}`, { method: 'DELETE' }, apiKey)
+}
+
+/** 批量导入标准 mcpServers 格式（Claude Desktop / Cursor 通用格式） */
+export async function importIntegrations(
+  mcpServers: Record<string, unknown>,
+  overwrite = false,
+  apiKey?: string,
+): Promise<{ imported: string[]; skipped: string[]; errors: string[] }> {
+  return integrationRequest('/import', {
+    method: 'POST',
+    body: JSON.stringify({ mcp_servers: mcpServers, overwrite }),
+  }, apiKey)
+}
+
+/** 导出 MCP 集成为标准 mcpServers 格式 */
+export async function exportIntegrations(
+  apiKey?: string,
+): Promise<{ mcpServers: Record<string, unknown> }> {
+  return integrationRequest('/export', {}, apiKey)
+}
+
+/**
+ * 测试集成连接（agent-server 执行：MCP initialize + tools/list；HTTP 端点探测）
+ * 测试结果自动回写后端注册中心
+ */
+export async function testIntegration(
+  name: string,
+  type: 'http' | 'mcp',
+  config: Record<string, unknown>,
+  apiKey?: string,
+): Promise<IntegrationTestResult> {
+  const res = await fetchWithTimeout(`${AGENT_API_BASE}/integrations/test`, {
+    method: 'POST',
+    headers: getHeaders(apiKey),
+    body: JSON.stringify({ name, type, config }),
+  })
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: `HTTP ${res.status}` }))
+    throw new Error(err.detail || `HTTP ${res.status}`)
+  }
+  return res.json()
+}
+
 /* ========== 恐惧贪婪指数 API ========== */
 
 /** 5 因子得分（0-100） */
