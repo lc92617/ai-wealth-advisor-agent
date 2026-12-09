@@ -23,6 +23,8 @@ from datetime import datetime, date, time as dtime
 from decimal import Decimal
 from typing import Any, Dict, List, Optional, Tuple
 
+from lumina_access import CHAT_TABS, MANAGED_PREFIX, can_access_conversation, current_identity, scoped_customer_id
+
 import pymysql
 import pymysql.cursors
 
@@ -222,6 +224,7 @@ _SCHEMA_STATEMENTS: List[str] = [
         industry VARCHAR(32) NOT NULL DEFAULT '综合',
         horizon VARCHAR(32) NOT NULL DEFAULT '中期',
         report_content LONGTEXT NOT NULL,
+        owner_scope CHAR(32) NULL,
         status VARCHAR(32) NOT NULL DEFAULT 'completed',
         error LONGTEXT NULL,
         created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -331,6 +334,13 @@ def init_db():
         with conn.cursor() as cur:
             for ddl in _SCHEMA_STATEMENTS:
                 cur.execute(ddl)
+        columns = _fetch_all(conn, "SHOW COLUMNS FROM research_reports LIKE 'owner_scope'")
+        if not columns:
+            try:
+                _execute(conn, "ALTER TABLE research_reports ADD COLUMN owner_scope CHAR(32) NULL")
+            except pymysql.MySQLError as error:
+                if error.args[0] != 1060:  # 另一个应用实例可能已添加同一列
+                    raise
         logger.info("OceanBase 数据库表初始化完成: %s@%s/%s",
                     settings.ob_host, settings.ob_port, settings.ob_database)
     finally:
@@ -453,7 +463,15 @@ def get_all_profiles() -> List[Dict[str, Any]]:
     """获取所有客户画像"""
     conn = _acquire()
     try:
-        return _fetch_all(conn, "SELECT * FROM customer_profiles ORDER BY created_at DESC")
+        identity = current_identity.get()
+        if identity is None:
+            return _fetch_all(conn, "SELECT * FROM customer_profiles WHERE customer_id NOT LIKE %s ORDER BY created_at DESC",
+                              (MANAGED_PREFIX + "%",))
+        profiles = _fetch_all(conn, "SELECT * FROM customer_profiles WHERE customer_id LIKE %s ORDER BY created_at DESC",
+                              (identity.prefix + "%",))
+        for profile in profiles:
+            profile["customer_id"] = profile["customer_id"].removeprefix(identity.prefix)
+        return profiles
     finally:
         release_connection(conn)
 
@@ -462,7 +480,10 @@ def get_profile(customer_id: str) -> Optional[Dict[str, Any]]:
     """获取指定客户画像"""
     conn = _acquire()
     try:
-        return _fetch_one(conn, "SELECT * FROM customer_profiles WHERE customer_id=%s", (customer_id,))
+        profile = _fetch_one(conn, "SELECT * FROM customer_profiles WHERE customer_id=%s", (scoped_customer_id(customer_id),))
+        if profile:
+            profile["customer_id"] = customer_id
+        return profile
     finally:
         release_connection(conn)
 
@@ -477,7 +498,7 @@ def create_profile(profile: Dict[str, Any]) -> Dict[str, Any]:
             "investment_horizon, investment_amount, focus_sectors, age, occupation, annual_income) "
             "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
             (
-                profile["customer_id"], profile["name"],
+                scoped_customer_id(profile["customer_id"]), profile["name"],
                 profile.get("risk_tolerance", "平衡型"),
                 profile.get("investment_experience", "一般"),
                 profile.get("investment_horizon", "中期"),
@@ -488,8 +509,11 @@ def create_profile(profile: Dict[str, Any]) -> Dict[str, Any]:
                 profile.get("annual_income", ""),
             ),
         )
-        return _fetch_one(conn, "SELECT * FROM customer_profiles WHERE customer_id=%s",
-                          (profile["customer_id"],)) or profile
+        saved = _fetch_one(conn, "SELECT * FROM customer_profiles WHERE customer_id=%s",
+                           (scoped_customer_id(profile["customer_id"]),))
+        if saved:
+            saved["customer_id"] = profile["customer_id"]
+        return saved or profile
     finally:
         release_connection(conn)
 
@@ -513,10 +537,13 @@ def update_profile(customer_id: str, profile: Dict[str, Any]) -> Optional[Dict[s
                 profile.get("age", 35),
                 profile.get("occupation", ""),
                 profile.get("annual_income", ""),
-                customer_id,
+                scoped_customer_id(customer_id),
             ),
         )
-        return _fetch_one(conn, "SELECT * FROM customer_profiles WHERE customer_id=%s", (customer_id,))
+        profile = _fetch_one(conn, "SELECT * FROM customer_profiles WHERE customer_id=%s", (scoped_customer_id(customer_id),))
+        if profile:
+            profile["customer_id"] = customer_id
+        return profile
     finally:
         release_connection(conn)
 
@@ -525,7 +552,7 @@ def delete_profile(customer_id: str) -> bool:
     """删除客户画像"""
     conn = _acquire()
     try:
-        return _execute(conn, "DELETE FROM customer_profiles WHERE customer_id=%s", (customer_id,)) > 0
+        return _execute(conn, "DELETE FROM customer_profiles WHERE customer_id=%s", (scoped_customer_id(customer_id),)) > 0
     finally:
         release_connection(conn)
 
@@ -555,6 +582,8 @@ def save_conversation(
 
 def get_conversation_history(thread_id: str, limit: int = 50) -> List[Dict[str, Any]]:
     """获取对话历史"""
+    if not can_access_conversation(thread_id):
+        return []
     conn = _acquire()
     try:
         return _fetch_all(
@@ -567,7 +596,17 @@ def get_conversation_history(thread_id: str, limit: int = 50) -> List[Dict[str, 
 
 
 def get_all_threads(limit: int = 50, offset: int = 0) -> List[Dict[str, Any]]:
-    """获取所有对话线程摘要（含第一条用户消息作为标题，支持分页）"""
+    """获取当前用户有权阅读的对话摘要。"""
+    identity = current_identity.get()
+    if identity is None:
+        scope_sql, scope_params = "c1.thread_id NOT LIKE %s", (MANAGED_PREFIX + "%",)
+    else:
+        tabs = sorted(identity.tabs & CHAT_TABS)
+        if not tabs:
+            return []
+        placeholders = ",".join(["%s"] * len(tabs))
+        scope_sql = f"c1.thread_id LIKE %s AND c1.tab_type IN ({placeholders})"
+        scope_params = (identity.prefix + "%", *tabs)
     conn = _acquire()
     try:
         return _fetch_all(
@@ -579,9 +618,10 @@ def get_all_threads(limit: int = 50, offset: int = 0) -> List[Dict[str, Any]]:
             " WHERE c2.thread_id = c1.thread_id AND c2.role = 'user' "
             " ORDER BY c2.created_at ASC, c2.id ASC LIMIT 1) AS first_message "
             "FROM conversations c1 "
+            f"WHERE {scope_sql} "
             "GROUP BY c1.thread_id, c1.customer_id, c1.tab_type "
             "ORDER BY last_active DESC LIMIT %s OFFSET %s",
-            (limit, offset),
+            (*scope_params, limit, offset),
         )
     finally:
         release_connection(conn)
@@ -593,6 +633,8 @@ def delete_thread(thread_id: str) -> bool:
     :param thread_id: 线程ID
     :return: 是否成功删除
     """
+    if not can_access_conversation(thread_id):
+        return False
     conn = _acquire()
     try:
         deleted = _execute(conn, "DELETE FROM conversations WHERE thread_id = %s", (thread_id,)) > 0
@@ -611,37 +653,41 @@ def delete_thread(thread_id: str) -> bool:
 def save_report(topic: str, report: str, industry: str = "综合", horizon: str = "中期",
                 status: str = "completed", error: Optional[str] = None) -> int:
     """保存投研报告，返回报告ID"""
+    identity = current_identity.get()
     conn = _acquire()
     try:
         return _execute_lastid(
             conn,
-            "INSERT INTO research_reports (topic, industry, horizon, report_content, status, error) "
-            "VALUES (%s,%s,%s,%s,%s,%s)",
-            (topic, industry, horizon, report, status, error),
+            "INSERT INTO research_reports (topic, industry, horizon, report_content, status, error, owner_scope) "
+            "VALUES (%s,%s,%s,%s,%s,%s,%s)",
+            (topic, industry, horizon, report, status, error, identity.scope if identity else None),
         )
     finally:
         release_connection(conn)
 
 
 def get_reports(limit: int = 20) -> List[Dict[str, Any]]:
-    """获取最近投研报告列表"""
+    """获取当前用户的最近投研报告列表"""
+    identity = current_identity.get()
     conn = _acquire()
     try:
         return _fetch_all(
             conn,
             "SELECT id, topic, industry, horizon, status, created_at "
-            "FROM research_reports ORDER BY created_at DESC LIMIT %s",
-            (limit,),
+            "FROM research_reports WHERE owner_scope <=> %s ORDER BY created_at DESC LIMIT %s",
+            (identity.scope if identity else None, limit),
         )
     finally:
         release_connection(conn)
 
 
 def get_report(report_id: int) -> Optional[Dict[str, Any]]:
-    """获取指定报告完整内容"""
+    """获取当前用户的指定报告完整内容"""
+    identity = current_identity.get()
     conn = _acquire()
     try:
-        return _fetch_one(conn, "SELECT * FROM research_reports WHERE id=%s", (report_id,))
+        return _fetch_one(conn, "SELECT * FROM research_reports WHERE id=%s AND owner_scope <=> %s",
+                          (report_id, identity.scope if identity else None))
     finally:
         release_connection(conn)
 

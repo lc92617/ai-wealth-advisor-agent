@@ -1,8 +1,7 @@
 import { create } from 'zustand'
 import type { ToastItem } from './components/Toast'
-import type { AuthUser } from './api'
 
-export type TabType = 'fund-qa' | 'research' | 'wealth-advisor' | 'wealth-kb' | 'fear-greed' | 'agent'
+export type TabType = 'fund-qa' | 'research' | 'wealth-advisor' | 'wealth-kb' | 'fear-greed' | 'agent' | 'wealth-pilot'
 export type ThemeType = 'light' | 'dark'
 
 /** 生成 UUID，兼容非安全上下文（HTTP）下 crypto.randomUUID 不可用的情况 */
@@ -48,22 +47,16 @@ export interface ResearchStage {
   message: string
 }
 
-/** 从 localStorage 恢复的状态 */
-function loadPersistedState() {
+function loadTheme(): ThemeType {
   try {
-    const raw = localStorage.getItem('wealth-advisor-state')
-    if (!raw) return {}
-    const data = JSON.parse(raw)
-    return {
-      messages: data.messages || [],
-      activeTab: data.activeTab || 'fund-qa',
-      customerId: data.customerId || 'customer1',
-      apiKey: data.apiKey || '',
-      threadId: data.threadId || uuid(),
-      theme: data.theme || 'light',
-      authUser: data.authUser || null,
-    }
-  } catch { return {} }
+    const currentTheme = localStorage.getItem('wealth-advisor-theme')
+    const previousState = localStorage.getItem('wealth-advisor-state')
+    localStorage.removeItem('wealth-advisor-state')
+    localStorage.removeItem('wealth_advisor_tokens')
+    return (currentTheme || (previousState && JSON.parse(previousState).theme)) === 'dark' ? 'dark' : 'light'
+  } catch {
+    return 'light'
+  }
 }
 
 interface ChatStore {
@@ -71,13 +64,10 @@ interface ChatStore {
   activeTab: TabType
   isLoading: boolean
   customerId: string
-  apiKey: string
   researchStages: ResearchStage[]
   isStreaming: boolean
   threadId: string
   theme: ThemeType
-  /** 当前登录用户 */
-  authUser: AuthUser | null
   /** Toast通知列表 */
   toasts: ToastItem[]
   /** 每个Tab独立的消息缓存，切换Tab时保留对话 */
@@ -88,7 +78,6 @@ interface ChatStore {
   setActiveTab: (tab: TabType) => void
   setLoading: (loading: boolean) => void
   setCustomerId: (id: string) => void
-  setApiKey: (key: string) => void
   clearMessages: () => void
   setResearchStages: (stages: ResearchStage[]) => void
   updateResearchStage: (key: string, update: Partial<ResearchStage>) => void
@@ -102,9 +91,7 @@ interface ChatStore {
   /** 更新指定消息（智能体流式：追加内容/更新工具卡片；流式期间不落盘） */
   updateMessage: (id: string, updater: (m: Message) => Message) => void
   /** 立即持久化当前状态（流式结束后调用） */
-  persistNow: () => void
   /** 设置当前登录用户 */
-  setAuthUser: (user: AuthUser | null) => void
   /** Toast通知管理 */
   addToast: (toast: Omit<ToastItem, 'id'>) => void
   removeToast: (id: string) => void
@@ -112,44 +99,26 @@ interface ChatStore {
   setMessageFeedback: (msgId: string, feedback: 1 | -1 | 0) => void
 }
 
-function persist(state: Partial<ChatStore>) {
-  try {
-    localStorage.setItem('wealth-advisor-state', JSON.stringify({
-      messages: state.messages,
-      activeTab: state.activeTab,
-      customerId: state.customerId,
-      apiKey: state.apiKey,
-      threadId: state.threadId,
-      theme: state.theme,
-      authUser: state.authUser,  // 修复：持久化登录用户信息
-    }))
-  } catch { /* 忽略存储错误 */ }
-}
-
 export const useChatStore = create<ChatStore>((set, get) => {
-  const persisted = loadPersistedState()
-
   return {
-    messages: persisted.messages || [],
-    activeTab: (persisted.activeTab as TabType) || 'fund-qa',
+    messages: [],
+    activeTab: 'fund-qa',
     isLoading: false,
-    customerId: persisted.customerId || 'customer1',
-    apiKey: persisted.apiKey || '',
+    customerId: 'customer1',
     researchStages: [],
     isStreaming: false,
-    threadId: persisted.threadId || uuid(),
-    theme: (persisted.theme as ThemeType) || 'light',
-    authUser: (persisted.authUser as AuthUser) || null,
+    threadId: uuid(),
+    theme: loadTheme(),
     toasts: [],
-    tabMessages: { 'fund-qa': persisted.messages || [], 'research': [], 'wealth-advisor': [], 'wealth-kb': [], 'fear-greed': [], 'agent': [] },
-    tabThreadIds: { 'fund-qa': persisted.threadId || uuid(), 'research': uuid(), 'wealth-advisor': uuid(), 'wealth-kb': uuid(), 'fear-greed': uuid(), 'agent': uuid() },
+    tabMessages: { 'fund-qa': [], research: [], 'wealth-advisor': [], 'wealth-kb': [], 'fear-greed': [], agent: [], 'wealth-pilot': [] },
+    tabThreadIds: { 'fund-qa': uuid(), research: uuid(), 'wealth-advisor': uuid(), 'wealth-kb': uuid(), 'fear-greed': uuid(), agent: uuid(), 'wealth-pilot': uuid() },
 
     addMessage: (message) =>
       set((state) => {
         const next = {
           messages: [...state.messages, { ...message, id: `${Date.now()}-${Math.random().toString(36).slice(2, 9)}`, timestamp: Date.now() }],
         }
-        persist({ ...state, ...next })
+
         return next
       }),
 
@@ -168,12 +137,11 @@ export const useChatStore = create<ChatStore>((set, get) => {
         tabThreadIds: newTabThreadIds,
       }
       set(next)
-      persist({ ...state, ...next })
+
     },
 
     setLoading: (loading) => set({ isLoading: loading }),
-    setCustomerId: (id) => { set({ customerId: id }); persist(get()) },
-    setApiKey: (key) => { set({ apiKey: key }); persist(get()) },
+    setCustomerId: (id) => set({ customerId: id }),
     clearMessages: () => set({ messages: [] }),
 
     setResearchStages: (stages) => set({ researchStages: stages }),
@@ -201,13 +169,13 @@ export const useChatStore = create<ChatStore>((set, get) => {
         tabThreadIds: { ...state.tabThreadIds, [state.activeTab]: tid } as Record<TabType, string>,
       }
       set(next)
-      persist({ ...state, ...next })
+
     },
 
     toggleTheme: () => {
       const next = { theme: get().theme === 'light' ? 'dark' as ThemeType : 'light' as ThemeType }
       set(next)
-      persist(get())
+      localStorage.setItem('wealth-advisor-theme', next.theme)
       document.documentElement.setAttribute('data-theme', next.theme)
     },
 
@@ -220,7 +188,7 @@ export const useChatStore = create<ChatStore>((set, get) => {
       // 移除最后一条用户消息之后的所有消息
       const next = { messages: msgs.slice(0, msgs.length - 1 - lastUserIdx) }
       set(next)
-      persist({ ...get(), ...next })
+
       return lastUserMsg.content
     },
 
@@ -232,7 +200,6 @@ export const useChatStore = create<ChatStore>((set, get) => {
         return next
       }),
 
-    persistNow: () => { persist(get()) },
 
     addToast: (toast) =>
       set((state) => ({
@@ -251,24 +218,15 @@ export const useChatStore = create<ChatStore>((set, get) => {
             m.id === msgId ? { ...m, feedback } : m
           ),
         }
-        persist({ ...state, ...next })
+
         return next
       }),
 
-    setAuthUser: (user) =>
-      set((state) => {
-        const next: Partial<ChatStore> = { authUser: user }
-        if (user === null) {
-          next.messages = []
-        }
-        persist({ ...state, ...next })
-        return next
-      }),
+
   }
 })
 
 // 初始化主题
 if (typeof document !== 'undefined') {
-  const saved = loadPersistedState()
-  document.documentElement.setAttribute('data-theme', saved.theme || 'light')
+  document.documentElement.setAttribute('data-theme', useChatStore.getState().theme)
 }

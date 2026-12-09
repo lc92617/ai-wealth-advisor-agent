@@ -26,6 +26,7 @@ const prompts: Record<TabType, string[]> = {
   ],
   /** 恐贪指数为独立页面（FearGreedPage），无聊天快捷提问 */
   'fear-greed': [],
+  'wealth-pilot': [],
   agent: [
     '查询上证指数今日行情',
     '分析一下贵州茅台',

@@ -25,7 +25,11 @@ import { buildToolsFromIntegrations, type BuiltTools } from './integrations.js';
 const PROVIDER_ID = 'wealth-llm';
 
 /** 系统提示词模板：中文财富领域通用 Agent（工具清单部分动态生成） */
-function buildSystemPrompt(toolDescriptions: string[], warnings: string[]): string {
+function buildSystemPrompt(
+  toolDescriptions: string[],
+  warnings: string[],
+  userMemorySection = '',
+): string {
   const toolsSection =
     toolDescriptions.length > 0
       ? toolDescriptions.join('\n')
@@ -42,7 +46,7 @@ function buildSystemPrompt(toolDescriptions: string[], warnings: string[]): stri
 你可以调用以下工具来回答用户问题，请根据问题性质自主选择：
 
 ${toolsSection}
-${warningSection}
+${warningSection}${userMemorySection}
 ## 工作准则
 1. **数据优先**：涉及具体数字/行情/最新动态时，必须先调用提供实时数据的工具获取真实数据，严禁编造数据。
 2. **工具组合**：复杂问题可组合多个工具，例如"分析新能源行业并给出配置建议"可组合深度分析与实时数据两类工具。
@@ -132,17 +136,30 @@ export async function resolveModel() {
   return model;
 }
 
+/** 会话创建选项 */
+export interface CreateWealthSessionOptions {
+  /**
+   * 重建场景：传入包含历史条目的 SessionManager（由 MySQL 加载条目构建），
+   * 未提供时创建全新 in-memory 会话
+   */
+  sessionManager?: SessionManager;
+  /** 用户画像段落（长期记忆注入，空串表示无记忆/匿名身份） */
+  userMemorySection?: string;
+}
+
 /**
  * 创建一个新的 pi Agent 会话
  *
  * 工具集从集成注册中心动态构建（HTTP 工具 + MCP 工具），
- * 系统提示词按当前启用的工具动态生成。
+ * 系统提示词按当前启用的工具动态生成，可拼接用户画像长期记忆。
  *
  * @param getAuthHeader 认证头获取函数（每次工具执行时调用，支持 JWT 刷新）
+ * @param options 可选：外部 SessionManager（会话恢复重建）与用户画像段落
  * @returns pi AgentSession 与该会话的工具元信息（label 映射等）
  */
 export async function createWealthAgentSession(
   getAuthHeader: AuthHeaderGetter,
+  options: CreateWealthSessionOptions = {},
 ): Promise<{ session: AgentSession; built: BuiltTools }> {
   const runtime = await getModelRuntime();
   const model = await resolveModel();
@@ -150,7 +167,11 @@ export async function createWealthAgentSession(
   // 动态构建工具集（HTTP 集成 + MCP 集成；MCP 连接失败记入 warnings 不阻断）
   // 必须先于 loader 创建：系统提示词按当前启用的工具动态生成
   const built = await buildToolsFromIntegrations(getAuthHeader);
-  const systemPrompt = buildSystemPrompt(built.toolDescriptions, built.warnings);
+  const systemPrompt = buildSystemPrompt(
+    built.toolDescriptions,
+    built.warnings,
+    options.userMemorySection ?? '',
+  );
 
   const cwd = process.cwd();
   const loader = new DefaultResourceLoader({
@@ -178,7 +199,8 @@ export async function createWealthAgentSession(
     // 安全白名单：仅启用动态构建的自定义工具，禁用全部内置编码工具（bash/edit/write/read 等）
     tools: built.toolNames,
     customTools: built.tools,
-    sessionManager: SessionManager.inMemory(),
+    // 重建场景复用含历史条目的 manager（短期记忆恢复）；否则全新 in-memory 会话
+    sessionManager: options.sessionManager ?? SessionManager.inMemory(),
   });
 
   return { session, built };

@@ -367,3 +367,17 @@ print(result["final_response"])
 - **代码规模**：约2500+ 行Python代码
 - **LLM模型**：Qwen-Turbo-2025-04-28
 - **最后更新**：2026年6月
+
+## 通过 Lumina 网关运行财富工作台
+
+对外入口为同一个 Lumina 域名下的 `/wealth-advisor/`。在 Lumina 根目录运行以下命令。
+
+```sh
+docker compose -f docker-compose.yml -f docker-compose.wealth-advisor.yml -f docker-compose.wealth-pilot.yml up -d --build
+```
+
+工作台部署文件读取 `WEALTH_ADVISOR_PROXY_KEY`（至少 32 位可见 ASCII 字符）、`WEALTH_ADVISOR_ORIGIN`（例如 `https://lumina.example.com`）和可选的 `WEALTH_ADVISOR_ENV_FILE`（默认本目录的 `.env`）。业务数据库、Redis 和模型配置继续从应用的环境文件读取。Wealth Pilot 使用独立的 Gateway 代理密钥、数据库和租户配置。React Tab 的普通请求和 AI 流直达工作台 Gateway，统一发送 Lumina Bearer。若工作台先单独上线，可以省略 Wealth Pilot 部署文件。
+
+Lumina V62 迁移注册六项 Tab 权限，并保留 Wealth Pilot 原权限记录和角色关联。系统超级管理员自动获得新增六项权限。通过 Lumina 为角色勾选 `wealth:app:agent`、`wealth:app:fund-qa`、`wealth:app:wealth-kb`、`wealth:app:research`、`wealth:app:wealth-advisor`、`wealth:app:fear-greed` 与 `wealth:app:wealth-pilot` 中所需的权限。智能体集成配置、指数底稿上传及企微推送需要系统租户的 `SUPER_ADMIN` 角色及对应 Tab 权限。
+
+工作台部署中的 Python 和 Node 容器只有内部网络入口，业务 API 通过 Lumina Gateway 转发。生产切换时使用同源入口，并替换旧的 Python、Node 和报告直连代理。已有会话、投研报告和客户画像需要明确归属后才能进入 Lumina 工作台的用户空间，旧数据会保留在原库。Python 后端初始化时给投研报告表补充归属列，应用数据库用户需能执行这项表结构变更。

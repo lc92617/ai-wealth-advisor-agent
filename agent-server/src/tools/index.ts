@@ -45,12 +45,19 @@ export async function callBackend(
   options: CallBackendOptions = {},
 ): Promise<string> {
   const { method = 'POST', body, signal, timeoutMs = config.toolTimeoutMs } = options;
-  const url = `${config.backendUrl}${path}`;
+  const managed = Boolean(config.proxyKey);
+  const pathname = path.split('?', 1)[0];
+  if (managed && (!/^\/api\/v1(?:\/[A-Za-z0-9_.-]+)+$/.test(pathname)
+      || pathname.split('/').some((part) => part === '.' || part === '..'))) {
+    throw new Error('工具端点须为工作台 API 路径');
+  }
+  const baseUrl = managed ? `${config.gatewayUrl}/wealth-advisor` : config.backendUrl;
+  const url = `${baseUrl}${path}`;
 
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
   if (authHeader?.startsWith('Bearer ')) {
     headers['Authorization'] = authHeader;
-  } else if (authHeader?.startsWith('X-API-Key')) {
+  } else if (!managed && authHeader?.startsWith('X-API-Key')) {
     // 兼容 "X-API-Key: abc" 与 "X-API-Key abc" 两种内部表示
     const key = authHeader.slice('X-API-Key'.length).replace(/^[:\s]+/, '').trim();
     if (key) headers['X-API-Key'] = key;
@@ -65,6 +72,7 @@ export async function callBackend(
     const res = await fetch(url, {
       method,
       headers,
+      redirect: managed ? 'error' : 'follow',
       body: method === 'POST' && body !== undefined ? JSON.stringify(body) : undefined,
       signal: controller.signal,
     });

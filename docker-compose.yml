@@ -60,6 +60,7 @@ services:
 
   # ========== 通用 Agent 服务（pi SDK + Node.js 22） ==========
   # LangGraph 子系统（基金问答/投研/财富顾问/知识库）经由此服务以工具形式暴露给 LLM
+  # 无状态节点架构：会话状态持久化到 OceanBase，可水平扩展多实例（nginx upstream 负载均衡）
   agent-server:
     build:
       context: ./agent-server
@@ -80,8 +81,73 @@ services:
       - SESSION_MAX_COUNT=${SESSION_MAX_COUNT:-50}
       - SESSION_IDLE_TIMEOUT_MS=${SESSION_IDLE_TIMEOUT_MS:-1800000}
       - CORS_ORIGINS=${CORS_ORIGINS:-http://localhost:5173,http://localhost:3000,http://localhost/wealth-advisor}
+      # OceanBase 会话持久化（无状态节点：会话条目实时落库，与 backend 复用 OB_* 约定）
+      - OB_HOST=${OB_HOST:-10.1.90.89}
+      - OB_PORT=${OB_PORT:-2883}
+      - OB_USER=${OB_USER:-}
+      - OB_PASSWORD=${OB_PASSWORD:-}
+      - OB_DATABASE=${OB_DATABASE:-wealth_advisor}
+      - AGENT_DB_POOL_SIZE=${AGENT_DB_POOL_SIZE:-8}
+      # 节点标识：留空自动生成（主机名-随机短ID）；多实例时也可显式指定
+      - AGENT_NODE_ID=${AGENT_NODE_ID:-}
+      # 分布式会话锁 TTL（毫秒，须覆盖最长单轮生成时间）
+      - SESSION_LOCK_TTL_MS=${SESSION_LOCK_TTL_MS:-900000}
+      # 会话摘要触发阈值（条目数）与保留段长度
+      - SESSION_SUMMARIZE_THRESHOLD=${SESSION_SUMMARIZE_THRESHOLD:-120}
+      - SESSION_SUMMARIZE_KEEP=${SESSION_SUMMARIZE_KEEP:-40}
+      # 用户偏好长期记忆
+      - MEMORY_INJECT_MAX_CHARS=${MEMORY_INJECT_MAX_CHARS:-2000}
+      - USER_MEMORY_ENABLED=${USER_MEMORY_ENABLED:-true}
+      # Redis 热缓存与分布式会话锁（连接现有实例；REDIS_URL 见 .env）
+      - REDIS_URL=${REDIS_URL:-redis://127.0.0.1:6379}
+      - SESSION_CACHE_TTL_MS=${SESSION_CACHE_TTL_MS:-604800000}
     volumes:
       # 挂载 .env 供容器内启动时解析（对应容器内 /app/.env，dist/config.js 向上查找命中）
+      - ./.env:/app/.env:ro
+    depends_on:
+      backend:
+        condition: service_healthy
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://localhost:8003/api/agent/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 15s
+      retries: 3
+
+  # agent-server 第二实例（水平扩展验证/生产扩容用；与首实例共享 OceanBase 会话状态）
+  agent-server-2:
+    build:
+      context: ./agent-server
+      dockerfile: Dockerfile
+    container_name: wealth-advisor-agent-server-2
+    ports:
+      - "8004:8003"
+    environment:
+      - TZ=Asia/Shanghai
+      - BACKEND_URL=${AGENT_BACKEND_URL:-http://backend:8002}
+      - LLM_API_KEY=${LLM_API_KEY:-${DASHSCOPE_API_KEY:-}}
+      - LLM_BASE_URL=${LLM_BASE_URL:-}
+      - LLM_MODEL_NAME=${LLM_MODEL_NAME:-}
+      - LLM_TEMPERATURE=${LLM_TEMPERATURE:-}
+      - SESSION_MAX_COUNT=${SESSION_MAX_COUNT:-50}
+      - SESSION_IDLE_TIMEOUT_MS=${SESSION_IDLE_TIMEOUT_MS:-1800000}
+      - CORS_ORIGINS=${CORS_ORIGINS:-http://localhost:5173,http://localhost:3000,http://localhost/wealth-advisor}
+      - OB_HOST=${OB_HOST:-10.1.90.89}
+      - OB_PORT=${OB_PORT:-2883}
+      - OB_USER=${OB_USER:-}
+      - OB_PASSWORD=${OB_PASSWORD:-}
+      - OB_DATABASE=${OB_DATABASE:-wealth_advisor}
+      - AGENT_DB_POOL_SIZE=${AGENT_DB_POOL_SIZE:-8}
+      - AGENT_NODE_ID=${AGENT_NODE_ID_2:-}
+      - SESSION_LOCK_TTL_MS=${SESSION_LOCK_TTL_MS:-900000}
+      - SESSION_SUMMARIZE_THRESHOLD=${SESSION_SUMMARIZE_THRESHOLD:-120}
+      - SESSION_SUMMARIZE_KEEP=${SESSION_SUMMARIZE_KEEP:-40}
+      - MEMORY_INJECT_MAX_CHARS=${MEMORY_INJECT_MAX_CHARS:-2000}
+      - USER_MEMORY_ENABLED=${USER_MEMORY_ENABLED:-true}
+      # Redis 热缓存与分布式会话锁（连接现有实例；REDIS_URL 见 .env）
+      - REDIS_URL=${REDIS_URL:-redis://127.0.0.1:6379}
+      - SESSION_CACHE_TTL_MS=${SESSION_CACHE_TTL_MS:-604800000}
+    volumes:
       - ./.env:/app/.env:ro
     depends_on:
       backend:

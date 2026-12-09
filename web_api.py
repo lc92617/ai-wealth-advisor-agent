@@ -18,10 +18,10 @@ import logging
 import time
 import tempfile
 import threading
-import uuid
 from typing import Optional, List, Tuple, Dict
 from datetime import datetime
 from contextlib import asynccontextmanager
+from urllib.parse import urlparse
 
 from fastapi import FastAPI, HTTPException, Request, Security, Depends, UploadFile, File
 from fastapi.middleware.cors import CORSMiddleware
@@ -46,6 +46,7 @@ sys.path.insert(0, os.path.join(BASE_DIR, "04-财富知识库（知识库）"))
 
 # 导入共享数据库模块（替换原有JSON DataStore）
 import db
+from lumina_access import PROXY_KEY, conversation_id, current_identity, gateway_identity, is_gateway
 
 # 顶部导入各助手模块（注意：import 仅加载模块代码，不完成任何初始化——
 # 所有助手均为懒加载，由下方 lifespan 启动钩子在服务启动时统一预热）
@@ -133,6 +134,8 @@ async def verify_api_key(api_key: str = Security(api_key_header)) -> str:
     :return: 验证通过的API Key
     :raises HTTPException: 认证失败时抛出401
     """
+    if current_identity.get() is not None:
+        return "lumina"
     valid_keys = _get_valid_api_keys()
     # 未配置API Key则不启用认证
     if not valid_keys:
@@ -389,17 +392,6 @@ def get_fund_qa_assistant(thread_id: Optional[str] = None):
     return _fund_qa_assistant
 
 
-def _gen_thread_id(prefix: str = "fund-qa") -> str:
-    """
-    生成一个唯一的会话线程 ID。
-
-    当请求未携带 thread_id 时也必须分配唯一 ID：
-    LangGraph 的 InMemorySaver 会把 thread_id=None 的所有请求写入默认线程
-    （"web-api-default"），导致不同会话之间互相"串记忆"。
-    """
-    return f"{prefix}-{datetime.now().strftime('%Y%m%d%H%M%S')}-{uuid.uuid4().hex[:8]}"
-
-
 def _is_fund_qa_v3(assistant) -> bool:
     """
     判断基金问答助手是否为 v3（LangGraph ReAct 版）。
@@ -600,7 +592,7 @@ async def health_check():
     return HealthResponse(
         status="running",
         api_key_configured=bool(api_key),
-        auth_enabled=bool(valid_keys),
+        auth_enabled=bool(PROXY_KEY or valid_keys),
         version=settings.app_version
     )
 
@@ -612,11 +604,11 @@ async def fund_qa(request: FundQARequest, api_key: str = Depends(verify_api_key)
     支持22条私募基金核心规则的智能匹配问答
     支持多轮对话：传入 thread_id 可保持上下文记忆
     """
+    thread_id = conversation_id("fund-qa", request.thread_id)
     try:
-        assistant = get_fund_qa_assistant(thread_id=request.thread_id)
+        assistant = get_fund_qa_assistant(thread_id=thread_id)
         # 会话线程：请求未携带 thread_id 时也分配唯一 ID，
         # 避免所有匿名请求共用 LangGraph 默认线程导致跨会话串记忆
-        thread_id = request.thread_id or _gen_thread_id("fund-qa")
 
         # 多轮对话上下文：获取同一线程的历史对话。
         # LangGraph InMemorySaver 在进程重启后会清空，这里以 DB 最近几条历史
@@ -685,12 +677,13 @@ async def research(request: ResearchRequest, api_key: str = Depends(verify_api_k
     五阶段深度分析流程：感知→建模→推理→决策→报告
     支持多轮对话：传入 thread_id 可保持上下文记忆
     """
+    thread_id = conversation_id("research", request.thread_id)
     try:
         # 多轮对话上下文：获取同一线程的历史对话
         context_messages = []
-        if request.thread_id:
+        if thread_id:
             try:
-                history = db.get_conversation_history(request.thread_id)
+                history = db.get_conversation_history(thread_id)
                 context_messages = [(m["role"], m["content"]) for m in history[-4:]]
             except Exception as e:
                 logger.debug("获取投研上下文失败: %s", str(e))
@@ -738,7 +731,6 @@ async def research(request: ResearchRequest, api_key: str = Depends(verify_api_k
             status="completed"
         )
         # 持久化对话记录（复用传入的 thread_id 或生成新ID）
-        thread_id = request.thread_id or f"research-{datetime.now().strftime('%Y%m%d%H%M%S')}"
         db.save_conversation(thread_id=thread_id, role="user", content=request.topic, tab_type="research")
         db.save_conversation(thread_id=thread_id, role="assistant", content=report_content[:500], tab_type="research")
 
@@ -765,9 +757,10 @@ async def wealth_advisor(request: WealthAdvisorRequest, api_key: str = Depends(v
     混合式财富顾问接口
     智能路由：简单查询快速响应，复杂查询深度分析
     """
+    thread_id = conversation_id("wealth-advisor", request.thread_id)
     try:
         result = await asyncio.wait_for(
-            asyncio.to_thread(run_wealth_advisor, request.query, request.customer_id, request.thread_id),
+            asyncio.to_thread(run_wealth_advisor, request.query, request.customer_id, thread_id),
             timeout=settings.request_timeout
         )
 
@@ -782,7 +775,6 @@ async def wealth_advisor(request: WealthAdvisorRequest, api_key: str = Depends(v
         response_text = result.get("final_response") or "未生成响应"
         mode = result.get("processing_mode") or "未知"
         # 持久化对话记录
-        thread_id = request.thread_id or f"wealth-{datetime.now().strftime('%Y%m%d%H%M%S')}"
         db.save_conversation(thread_id=thread_id, role="user", content=request.query,
                            customer_id=request.customer_id, processing_mode=mode, tab_type="wealth-advisor")
         db.save_conversation(thread_id=thread_id, role="assistant", content=response_text,
@@ -810,10 +802,10 @@ async def wealth_kb(request: WealthKBRequest, api_key: str = Depends(verify_api_
     财富知识库问答接口
     基于智眸知识库的智能问答，支持多轮对话：传入 thread_id 可保持上下文记忆
     """
+    thread_id = conversation_id("wealth-kb", request.thread_id)
     try:
         # 会话线程：未携带 thread_id 时分配唯一 ID，避免所有匿名请求共用
         # LangGraph 默认线程（"web-api-kb-default"）导致跨会话串记忆
-        thread_id = request.thread_id or _gen_thread_id("wealth-kb")
 
         # 多轮对话上下文：获取同一线程的历史对话（DB 兜底，仅作用于本线程）
         context_messages = []
@@ -915,11 +907,13 @@ async def wealth_kb_stream(
     """
     from fastapi.responses import StreamingResponse
 
+    thread_id = conversation_id("wealth-kb", thread_id)
+
     async def generate():
         try:
             # 会话线程：未携带 thread_id 时分配唯一 ID，避免所有匿名请求共用
             # LangGraph 默认线程导致跨会话串记忆
-            cur_thread_id = thread_id or _gen_thread_id("wealth-kb")
+            cur_thread_id = thread_id
 
             # 多轮对话上下文：获取同一线程的历史对话（DB 兜底，仅作用于本线程）
             context_messages = []
@@ -1036,6 +1030,14 @@ def _validate_integration_payload(item: IntegrationUpsert) -> None:
             raise HTTPException(status_code=400, detail="mcp 集成 env 必须是对象")
     else:
         raise HTTPException(status_code=400, detail="集成 type 仅支持 http / mcp")
+
+
+@app.get("/internal/agent-integrations", include_in_schema=False)
+def list_internal_agent_integrations(request: Request):
+    """Serve the enabled registry to the trusted agent service."""
+    if not is_gateway(request.headers):
+        raise HTTPException(403, "服务凭据无效")
+    return db.list_integrations(enabled_only=True)
 
 
 @app.get("/api/v1/integrations", tags=["智能体集成"])
@@ -1229,13 +1231,6 @@ async def get_conversation(thread_id: str, api_key: str = Depends(verify_api_key
 async def list_conversation_threads(api_key: str = Depends(verify_api_key)):
     """获取所有对话线程列表"""
     return db.get_all_threads()
-
-
-@app.get("/api/v1/conversations/{thread_id}", tags=["对话管理"])
-async def get_thread_messages(thread_id: str, api_key: str = Depends(verify_api_key)):
-    """获取指定线程的所有消息"""
-    messages = db.get_conversation_history(thread_id)
-    return messages
 
 
 @app.delete("/api/v1/conversations/{thread_id}", tags=["对话管理"])
@@ -1522,17 +1517,29 @@ async def fear_greed_public_report(trade_date: str, t: Optional[str] = None):
 # - PROVIDER 指示身份提供方；企微内置浏览器且 URL 无 code 时，先跳 OAuth 静默授权
 #   （snsapi_base，用户无感），回跳携带 code 后由本脚本上报，后端按 provider 解析身份落库；
 # - 其他浏览器/未配置授权的 provider 直接匿名上报，后端记 IP/UA；
+# - 匿名模式（FEAR_GREED_TRACK_ANONYMOUS）开启时不跳 OAuth，provider 仍随事件上报
+#   （标记来源渠道），仅用户身份不记录；
 # - pagehide 时通过 sendBeacon 上报停留时长。
 _TRACKER_JS_TEMPLATE = """
 <script>
 (function () {
   var EVENT_KEY = '__EVENT_KEY__';
   var PROVIDER = '__PROVIDER__';
+  // 匿名模式标记（后端注入 true/false）：true 时不跳 OAuth 静默授权，
+  // 仅匿名上报（provider 仍保留以标记事件来源渠道，用户身份不记录）
+  var ANONYMOUS = __ANONYMOUS__;
   var EVENT_VIEW = '__EVENT_VIEW__';
   var EVENT_CLOSE = '__EVENT_CLOSE__';
   var CORP_ID = '__CORP_ID__';
   var AGENT_ID = '__AGENT_ID__';
-  var API = '/api/v1/track/event';
+  // 报告页对外 base（来自 FEAR_GREED_PUBLIC_BASE_URL 的 scheme://host(:port)），
+  // 用于拼接 OAuth 的 redirect_uri，避免 location.origin 与企微后台配置的
+  // "应用可信域名"不一致（反代、内网、端口差异等都会导致 OAuth 报
+  // "redirect_uri 需使用应用可信域名"）。空字符串表示未配置，回退到当前 origin。
+  var REPORT_BASE = '__REPORT_BASE__';
+  // API 路径由后端注入 __API_BASE__（复用 FEAR_GREED_PUBLIC_BASE_URL 的路径部分），
+  // 保证埋点接口与报告页在同前缀下，便于 Nginx 反代且避免跨域
+  var API = '__API_BASE__/api/v1/track/event';
   var params = new URLSearchParams(location.search);
   var code = params.get('code');
 
@@ -1562,12 +1569,22 @@ _TRACKER_JS_TEMPLATE = """
   }
 
   // provider=wework：企微内置浏览器且未携带 code 时，先走 OAuth 静默授权获取身份
-  if (PROVIDER === 'wework' && /wxwork/i.test(navigator.userAgent) && CORP_ID && !code) {
-    var redirect = encodeURIComponent(location.origin + location.pathname + location.search);
+  // 若 URL 已带 OAuth 失败标记（errcode/error_code/error），说明上一次授权失败，
+  // 直接走匿名埋点流程，避免循环重定向到 OAuth 页面
+  // 匿名模式（ANONYMOUS=true）下跳过 OAuth，provider 仍随事件上报
+  var oauth_failed = params.get('errcode') || params.get('error_code') || params.get('error');
+  if (PROVIDER === 'wework' && !ANONYMOUS && /wxwork/i.test(navigator.userAgent) && CORP_ID && !code && !oauth_failed) {
+    // 优先用后端配置的 REPORT_BASE（与推送链接同 base），未配置才用当前 origin。
+    // querystring 仅保留 t（报告页访问令牌，OAuth 回跳后仍需通过 token 校验，
+    // 丢失会导致配置 FEAR_GREED_PUBLIC_TOKEN 时回跳 403），其余参数不带入
+    var oauthBase = REPORT_BASE || location.origin;
+    var redirect = oauthBase + location.pathname;
+    var tParam = params.get('t');
+    if (tParam) redirect += '?t=' + encodeURIComponent(tParam);
     location.replace(
       'https://open.weixin.qq.com/connect/oauth2/authorize' +
       '?appid=' + CORP_ID +
-      '&redirect_uri=' + redirect +
+      '&redirect_uri=' + encodeURIComponent(redirect) +
       '&response_type=code&scope=snsapi_base&state=track' +
       (AGENT_ID ? '&agentid=' + AGENT_ID : '') +
       '#wechat_redirect');
@@ -1582,6 +1599,17 @@ _TRACKER_JS_TEMPLATE = """
     var qs = params.toString();
     try { history.replaceState(null, '', location.pathname + (qs ? '?' + qs : '')); } catch (e) {}
   }
+  // OAuth 失败标记同样从地址栏移除，避免分享链接时带上错误参数，
+  // 但前面已基于 oauth_failed 跳过 OAuth 跳转，下次访问仍会再次尝试授权
+  if (oauth_failed) {
+    params.delete('errcode');
+    params.delete('errmsg');
+    params.delete('error_code');
+    params.delete('error_description');
+    params.delete('error');
+    var qs2 = params.toString();
+    try { history.replaceState(null, '', location.pathname + (qs2 ? '?' + qs2 : '')); } catch (e) {}
+  }
 
   var start = Date.now();
   report({event_type: EVENT_VIEW, event_key: EVENT_KEY, provider: PROVIDER,
@@ -1594,6 +1622,17 @@ _TRACKER_JS_TEMPLATE = """
 })();
 </script>
 """
+
+
+def _track_anonymous() -> bool:
+    """是否启用匿名埋点（FEAR_GREED_TRACK_ANONYMOUS=1/true/yes/on）。
+
+    开启后报告页不做企微 OAuth 静默授权跳转，provider 仍随事件上报
+    （标记来源渠道），仅不获取用户身份（后端记 IP/UA），
+    适用于不需要识别访问者身份、或企微"应用可信域名"未配置/不一致导致
+    OAuth 报"redirect_uri 需使用应用可信域名"的场景。
+    """
+    return os.getenv("FEAR_GREED_TRACK_ANONYMOUS", "").strip().lower() in {"1", "true", "yes", "on"}
 
 
 def _inject_tracker(
@@ -1611,14 +1650,33 @@ def _inject_tracker(
     :param provider: 身份提供方；传空串则纯匿名埋点（不做 OAuth 跳转）
     :param view_event / close_event: 进入/离开页面的事件类型名
     """
+    # 匿名模式开关：开启时前端不跳 OAuth 静默授权，provider 仍保留
+    # （标记事件来源渠道，便于按 provider 过滤统计），仅不获取用户身份
+    # （auth_code 为空，后端记 IP/UA）
     js = (
         _TRACKER_JS_TEMPLATE
         .replace("__EVENT_KEY__", str(event_key))
         .replace("__PROVIDER__", provider or "")
+        .replace("__ANONYMOUS__", "true" if _track_anonymous() else "false")
         .replace("__EVENT_VIEW__", view_event)
         .replace("__EVENT_CLOSE__", close_event)
         .replace("__CORP_ID__", os.getenv("WEWORK_CORP_ID", "") if provider == "wework" else "")
         .replace("__AGENT_ID__", os.getenv("WEWORK_AGENT_ID", "") if provider == "wework" else "")
+        # 从 FEAR_GREED_PUBLIC_BASE_URL 提取 scheme://host(:port)，注入前端作为 OAuth
+        # redirect_uri 的固定 base（避免 location.origin 与企微"应用可信域名"
+        # 配置不一致导致的 redirect_uri 报错）。
+        # 未配置时为空字符串，前端回退到当前 origin。
+        .replace(
+            "__REPORT_BASE__",
+            (lambda u: f"{u.scheme}://{u.netloc}" if (u.scheme and u.netloc) else "")(
+                urlparse(os.getenv("FEAR_GREED_PUBLIC_BASE_URL", ""))
+            ),
+        )
+        # 复用 FEAR_GREED_PUBLIC_BASE_URL 的路径部分作为埋点 API 的 base 路径。
+        # 仅取路径（如 /wealth-advisor），避免绝对 URL 导致跨域；与推送 URL 共用同一个 base，
+        # 保证埋点请求与报告页落在同一反代前缀下。
+        # 未配置或配置为空时退化为根路径（直连后端 /api/v1/track/event）。
+        .replace("__API_BASE__", urlparse(os.getenv("FEAR_GREED_PUBLIC_BASE_URL", "")).path.rstrip("/"))
     )
     if "</body>" in html:
         return html.replace("</body>", js + "</body>", 1)
@@ -1804,13 +1862,19 @@ def _push_fear_greed_impl(req):
     if rec is None:
         raise HTTPException(status_code=404, detail="no fear-greed data")
     final_date = rec["trade_date"]
-    base_url = (req.base_url or os.getenv("FEAR_GREED_PUBLIC_BASE_URL") or "").rstrip("/")
-    if not base_url:
-        raise HTTPException(status_code=400, detail="missing base_url")
-    token = os.getenv("FEAR_GREED_PUBLIC_TOKEN", "").strip()
-    url = f"{base_url}/fear-greed/report/{final_date}"
-    if token:
-        url = f"{url}?t={token}"
+    if current_identity.get() is not None:
+        origin = os.getenv("WEALTH_ADVISOR_ORIGIN", "").rstrip("/")
+        if not origin:
+            raise HTTPException(status_code=503, detail="工作台公开域名尚未配置")
+        url = f"{origin}/wealth-advisor/?tab=fear-greed&date={final_date}"
+    else:
+        base_url = (req.base_url or os.getenv("FEAR_GREED_PUBLIC_BASE_URL") or "").rstrip("/")
+        if not base_url:
+            raise HTTPException(status_code=400, detail="missing base_url")
+        token = os.getenv("FEAR_GREED_PUBLIC_TOKEN", "").strip()
+        url = f"{base_url}/fear-greed/report/{final_date}"
+        if token:
+            url = f"{url}?t={token}"
     return _send(req, client, final_date, url, rec)
 
 
@@ -1941,12 +2005,14 @@ async def fund_qa_stream(
     """
     from fastapi.responses import StreamingResponse
 
+    thread_id = conversation_id("fund-qa", thread_id)
+
     async def generate():
         try:
             assistant = get_fund_qa_assistant(thread_id=thread_id)
             # 会话线程：未携带 thread_id 时分配唯一 ID，
             # 避免共用 LangGraph 默认线程导致跨会话串记忆
-            cur_thread_id = thread_id or _gen_thread_id("fund-qa")
+            cur_thread_id = thread_id
 
             # 多轮对话上下文：获取同一线程的历史对话（DB 兜底，仅作用于本线程）
             context_messages = []
@@ -2004,6 +2070,8 @@ async def wealth_advisor_stream(
     """
     from fastapi.responses import StreamingResponse
 
+    thread_id = conversation_id("wealth-advisor", thread_id)
+
     async def generate():
         try:
             # 先发送处理模式提示
@@ -2031,7 +2099,7 @@ async def wealth_advisor_stream(
             # 持久化对话记录
             if not result.get("error"):
                 try:
-                    tid = thread_id or f"wealth-advisor-{datetime.now().strftime('%Y%m%d%H%M%S')}"
+                    tid = thread_id
                     db.save_conversation(thread_id=tid, role="user", content=query,
                                        customer_id=customer_id, processing_mode=mode, tab_type="wealth-advisor")
                     db.save_conversation(thread_id=tid, role="assistant", content=response_text,
@@ -2064,8 +2132,11 @@ async def research_stream(
     """
     from fastapi.responses import StreamingResponse
 
+    thread_id = conversation_id("research", thread_id)
+
     async def generate():
         report_text = ""
+        stop_event = threading.Event()
         try:
             # 多轮对话上下文
             context_messages = []
@@ -2091,7 +2162,6 @@ async def research_stream(
 
             # 将迭代移到线程中，通过队列传递
             queue = asyncio.Queue()
-            stop_event = threading.Event()
 
             def producer():
                 try:
@@ -2117,7 +2187,9 @@ async def research_stream(
                 if msg_type == "done":
                     # 持久化对话记录
                     try:
-                        tid = thread_id or f"research-{datetime.now().strftime('%Y%m%d%H%M%S')}"
+                        tid = thread_id
+                        if report_text:
+                            db.save_report(topic, report_text, industry, horizon)
                         db.save_conversation(thread_id=tid, role="user", content=topic, tab_type="research")
                         db.save_conversation(thread_id=tid, role="assistant", content=report_text[:500], tab_type="research")
                     except Exception as ps_err:
@@ -2136,6 +2208,8 @@ async def research_stream(
         except Exception as e:
             logger.error("流式投研异常: %s", str(e))
             yield f"data: {json.dumps({'error': str(e)}, ensure_ascii=False)}\n\n"
+        finally:
+            stop_event.set()
 
     return StreamingResponse(generate(), media_type="text/event-stream")
 
@@ -2235,12 +2309,14 @@ async def enhanced_request_middleware(request: Request, call_next):
         _total_requests += 1
 
     client_ip = request.client.host if request.client else "unknown"
+    identity = current_identity.get()
+    rate_limit_key = identity.scope if identity else client_ip
     start_time = time.time()
 
     # 速率限制检查（健康检查接口和根路径豁免）
-    skip_paths = {"/", "/docs", "/redoc", "/openapi.json"}
+    skip_paths = {"/", "/docs", "/redoc", "/openapi.json", "/internal/agent-integrations"}
     if request.url.path not in skip_paths and not request.url.path.startswith("/api/v1/health"):
-        if not rate_limiter.is_allowed(client_ip):
+        if not rate_limiter.is_allowed(rate_limit_key):
             with _counters_lock:
                 _rate_limited_count += 1
             logger.warning("速率限制触发: IP=%s, Path=%s", client_ip, request.url.path)
@@ -2270,6 +2346,26 @@ async def enhanced_request_middleware(request: Request, call_next):
     )
 
     return response
+
+
+@app.middleware("http")
+async def bind_lumina_identity(request: Request, call_next):
+    if not PROXY_KEY or request.url.path in {"/", "/internal/agent-integrations"}:
+        return await call_next(request)
+    from fastapi.responses import JSONResponse
+
+    identity = gateway_identity(request.headers)
+    if identity is None:
+        return JSONResponse({"detail": "请通过 Lumina Gateway 访问"}, status_code=403)
+    # These handlers belong to the standalone deployment.
+    path = request.url.path
+    if not path.startswith("/api/v1/") or path.startswith(("/api/v1/auth/", "/api/v1/track/")):
+        return JSONResponse({"detail": "接口未开放"}, status_code=404)
+    token = current_identity.set(identity)
+    try:
+        return await call_next(request)
+    finally:
+        current_identity.reset(token)
 
 
 # ========== 启动入口 ==========

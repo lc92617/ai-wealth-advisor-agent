@@ -1,14 +1,14 @@
 import { useCallback, useRef, useState, useMemo, useEffect } from 'react'
-import Header from './components/Header'
+import Header, { tabs } from './components/Header'
 import ChatArea from './components/ChatArea'
 import InputArea from './components/InputArea'
 import FearGreedPage from './components/FearGreedPage'
 import ToastContainer from './components/Toast'
 import SettingsPanel from './components/SettingsPanel'
-import LoginPanel from './components/LoginPanel'
+import WealthPilotTab from './components/WealthPilotTab'
 import ConversationHistory from './components/ConversationHistory'
-import { useChatStore, type ResearchStage } from './store'
-import { fundQAStream, researchStream, wealthAdvisorStream, wealthKBStream, agentChatStream, getCurrentUser, loadThreadMessages, type ChatStreamHandlers, type AuthUser } from './api'
+import { useChatStore, type ResearchStage, type TabType } from './store'
+import { fundQAStream, researchStream, wealthAdvisorStream, wealthKBStream, agentChatStream, getWorkspaceAccess, loadThreadMessages, ACCESS_CHANGED, type ChatStreamHandlers, type WorkspaceAccess } from './api'
 import { useKeyboardShortcuts } from './hooks/useKeyboardShortcuts'
 import useTypewriter from './hooks/useTypewriter'
 
@@ -22,18 +22,20 @@ const ALL_STAGES: ResearchStage[] = [
 
 export default function App() {
   const {
-    activeTab, customerId, apiKey, threadId,
+    activeTab, customerId, threadId,
     addMessage, setLoading, setStreaming,
     setResearchStages, updateResearchStage,
     removeLastAssistantMessage, setActiveTab,
     toasts, addToast, removeToast,
-    setAuthUser, updateMessage, persistNow,
+    updateMessage,
   } = useChatStore()
   const abortRef = useRef<AbortController | null>(null)
   const [researchIndustry, setResearchIndustry] = useState('综合')
   const [researchHorizon, setResearchHorizon] = useState('中期')
   const [settingsOpen, setSettingsOpen] = useState(false)
-  const [loginOpen, setLoginOpen] = useState(false)
+  const [access, setAccess] = useState<WorkspaceAccess | null>()
+  const [accessError, setAccessError] = useState(false)
+  const allowedTabs = tabs.map(({ key }) => key).filter((key) => access?.tabs.includes(key))
   const [historyOpen, setHistoryOpen] = useState(false)
 
   // 打字机播放：SSE 流式回答逐字展示，播放完成后提交完整消息
@@ -45,30 +47,6 @@ export default function App() {
     },
   })
 
-  // 自动尝试登录（仅组件挂载时执行一次，避免依赖循环）
-  useEffect(() => {
-    const stored = localStorage.getItem('wealth-advisor-state')
-    if (stored) {
-      try {
-        const parsed = JSON.parse(stored)
-        if (parsed.authUser) {
-          setAuthUser(parsed.authUser)
-          return
-        }
-      } catch { /* ignore */ }
-    }
-    // 无本地存储时尝试refresh token
-    getCurrentUser().then((user) => {
-      if (user) setAuthUser(user)
-    })
-  }, []) // 修复：移除 authUser 依赖，避免循环触发
-
-  // 认证成功回调
-  const handleAuthSuccess = useCallback((user: AuthUser) => {
-    setAuthUser(user)
-    addToast({ type: 'success', message: `欢迎回来，${user.display_name || user.username}！`, duration: 3000 })
-  }, [setAuthUser, addToast])
-
   // 核心发送逻辑
   const executeSend = useCallback(
     async (message: string) => {
@@ -77,6 +55,7 @@ export default function App() {
       }
       const controller = new AbortController()
       abortRef.current = controller
+      const isCurrent = () => abortRef.current === controller && !controller.signal.aborted
 
       setLoading(true)
 
@@ -100,6 +79,7 @@ export default function App() {
           await streamFn(
             {
               onMode: (mode) => {
+                if (!isCurrent()) return
                 if (withModePrefix) {
                   modePrefix = mode === 'reactive' ? '[快速响应] ' : '[深度分析] '
                 }
@@ -116,6 +96,7 @@ export default function App() {
             controller.signal,
           )
           // SSE 流结束：标记缓冲终点，待打字机播完剩余文本
+          if (!isCurrent()) return
           typewriter.finish()
           await typewriter.idle()
         }
@@ -126,11 +107,11 @@ export default function App() {
             const isWealthKb = activeTab === 'wealth-kb'
             await runStreamingChat((handlers, sig) =>
               isWealthKb
-                ? wealthKBStream(message, threadId, apiKey || undefined, handlers, sig)
-                : fundQAStream(message, threadId, apiKey || undefined, handlers, sig),
+                ? wealthKBStream(message, threadId, handlers, sig)
+                : fundQAStream(message, threadId, handlers, sig),
             )
           } finally {
-            setStreaming(false)
+            if (isCurrent()) setStreaming(false)
           }
         } else if (activeTab === 'research') {
           setStreaming(true)
@@ -138,12 +119,12 @@ export default function App() {
 
           try {
             await researchStream(
-              message, researchIndustry, researchHorizon, threadId, apiKey || undefined,
+              message, researchIndustry, researchHorizon, threadId,
               (stage, name, msg) => {
-                updateResearchStage(stage, { status: 'running', name, message: msg })
+                if (isCurrent()) updateResearchStage(stage, { status: 'running', name, message: msg })
               },
               (stage, name, summary) => {
-                updateResearchStage(stage, { status: 'done', name, message: summary })
+                if (isCurrent()) updateResearchStage(stage, { status: 'done', name, message: summary })
               },
               (report) => {
                 response = report
@@ -154,7 +135,7 @@ export default function App() {
               controller.signal,
             )
           } finally {
-            setStreaming(false)
+            if (isCurrent()) setStreaming(false)
           }
         } else if (activeTab === 'agent') {
           // 智能体：SSE 实时消息（文本增量 + 工具卡片），不用打字机
@@ -174,18 +155,19 @@ export default function App() {
             await agentChatStream(
               message,
               threadId,
-              apiKey || undefined,
               {
                 onSession: (sid) => {
                   // 服务端确认的会话ID（首次为服务端生成，后续与 threadId 一致）
-                  if (sid && sid !== threadId) {
+                  if (isCurrent() && sid && sid !== threadId) {
                     useChatStore.setState({ threadId: sid })
                   }
                 },
                 onChunk: (delta) => {
+                  if (!isCurrent()) return
                   updateMessage(agentMsgId, (m) => ({ ...m, content: m.content + delta }))
                 },
                 onToolUse: (tc) => {
+                  if (!isCurrent()) return
                   updateMessage(agentMsgId, (m) => ({
                     ...m,
                     toolCalls: [...(m.toolCalls || []), {
@@ -198,6 +180,7 @@ export default function App() {
                   }))
                 },
                 onToolResult: (tc) => {
+                  if (!isCurrent()) return
                   updateMessage(agentMsgId, (m) => ({
                     ...m,
                     toolCalls: (m.toolCalls || []).map((c) =>
@@ -228,8 +211,7 @@ export default function App() {
                 ? m
                 : { ...m, content: '（本次未生成内容，请重试或换个问法）' },
             )
-            persistNow()
-            setStreaming(false)
+            if (isCurrent()) setStreaming(false)
           }
         } else {
           // wealth-advisor：SSE + 打字机（mode 前缀先入缓冲）
@@ -237,18 +219,19 @@ export default function App() {
           try {
             await runStreamingChat(
               (handlers, sig) =>
-                wealthAdvisorStream(message, customerId, threadId, apiKey || undefined, handlers, sig),
+                wealthAdvisorStream(message, customerId, threadId, handlers, sig),
               true,
             )
           } finally {
-            setStreaming(false)
+            if (isCurrent()) setStreaming(false)
           }
         }
 
-        if (response) {
+        if (isCurrent() && response) {
           addMessage({ role: 'assistant', content: response })
         }
       } catch (err) {
+        if (!isCurrent()) return
         typewriter.cancel()
         if (err instanceof DOMException && err.name === 'AbortError') {
           addToast({ type: 'info', message: '已停止生成' })
@@ -270,23 +253,26 @@ export default function App() {
         })
         addToast({ type: 'error', message: `请求失败：${errorMsg}`, duration: 5000 })
       } finally {
-        setLoading(false)
-        abortRef.current = null
+        if (abortRef.current === controller) {
+          setLoading(false)
+          abortRef.current = null
+        }
       }
     },
-    [activeTab, customerId, apiKey, threadId, researchIndustry, researchHorizon,
+    [activeTab, customerId, threadId, researchIndustry, researchHorizon,
      addMessage, setLoading, setStreaming, setResearchStages, updateResearchStage,
-     updateMessage, persistNow,
+     updateMessage,
      typewriter.begin, typewriter.append, typewriter.finish, typewriter.cancel, typewriter.idle],
   )
 
   // 发送新消息
   const handleSend = useCallback(
     (message: string) => {
+      if (!access?.tabs.includes(activeTab)) return
       addMessage({ role: 'user', content: message })
       executeSend(message)
     },
-    [addMessage, executeSend],
+    [access, activeTab, addMessage, executeSend],
   )
 
   // 停止生成
@@ -300,23 +286,75 @@ export default function App() {
     setStreaming(false)
   }, [typewriter.cancel, setLoading, setStreaming])
 
+  const selectTab = useCallback((tab: TabType) => {
+    if (useChatStore.getState().activeTab !== tab) {
+      handleStop()
+      setActiveTab(tab)
+    }
+    const url = new URL(window.location.href)
+    url.searchParams.set('tab', tab)
+    window.history.replaceState(null, '', url)
+  }, [handleStop, setActiveTab])
+
+  useEffect(() => {
+    let request: AbortController | undefined
+    const refreshAccess = async () => {
+      request?.abort()
+      const controller = new AbortController()
+      request = controller
+      try {
+        const result = await getWorkspaceAccess(controller.signal)
+        if (controller.signal.aborted) return
+        const authorized = tabs.map(({ key }) => key).filter((key) => result?.tabs.includes(key))
+        const target = new URLSearchParams(window.location.search).get('tab')
+        const next = authorized.find((tab) => tab === target) ?? authorized[0]
+        if (next) selectTab(next)
+        else handleStop()
+        setAccess(result)
+        setAccessError(false)
+      } catch {
+        if (!controller.signal.aborted) {
+          handleStop()
+          setAccess(null)
+          setAccessError(true)
+        }
+      }
+    }
+    const refreshWhenVisible = () => {
+      if (!document.hidden) void refreshAccess()
+    }
+    const handleTokenChange = (event: StorageEvent) => {
+      if (event.key === 'lumina_token' || event.key === null) window.location.reload()
+    }
+    void refreshAccess()
+    window.addEventListener(ACCESS_CHANGED, refreshAccess)
+    window.addEventListener('storage', handleTokenChange)
+    document.addEventListener('visibilitychange', refreshWhenVisible)
+    return () => {
+      request?.abort()
+      window.removeEventListener(ACCESS_CHANGED, refreshAccess)
+      window.removeEventListener('storage', handleTokenChange)
+      document.removeEventListener('visibilitychange', refreshWhenVisible)
+    }
+  }, [selectTab, handleStop])
+
   // 重新生成
   const handleRegenerate = useCallback(() => {
+    if (!access?.tabs.includes(activeTab) || activeTab === 'wealth-pilot' || activeTab === 'fear-greed') return
     const lastUserQuery = removeLastAssistantMessage()
     if (lastUserQuery) {
       executeSend(lastUserQuery)
     }
-  }, [removeLastAssistantMessage, executeSend])
+  }, [access, activeTab, removeLastAssistantMessage, executeSend])
 
   // 加载历史对话线程
   const handleSelectThread = useCallback(
     async (threadId: string, tabType: string) => {
+      const tab = allowedTabs.find((item) => item === tabType)
+      if (!tab) return
       try {
         const msgs = await loadThreadMessages(threadId)
-        // 切换到对应Tab
-        if (tabType === 'fund-qa' || tabType === 'research' || tabType === 'wealth-advisor' || tabType === 'wealth-kb') {
-          setActiveTab(tabType)
-        }
+        selectTab(tab)
         // 加载消息（带ID和时间戳）
         const loadedMessages = msgs.map((m: any) => ({
           id: `${Date.now()}-${Math.random().toString(36).slice(2, 9)}`,
@@ -334,7 +372,7 @@ export default function App() {
         addToast({ type: 'error', message: '加载历史对话失败', duration: 3000 })
       }
     },
-    [setActiveTab, addToast],
+    [allowedTabs, selectTab, addToast],
   )
 
   // 键盘快捷键
@@ -352,15 +390,33 @@ export default function App() {
   ], [handleStop, handleRegenerate])
   useKeyboardShortcuts(shortcuts)
 
+  if (!access || allowedTabs.length === 0) {
+    return (
+      <div className="grid min-h-screen place-items-center bg-bg-primary p-6 text-center text-text-primary">
+        <div role="status" className="grid gap-3">
+          <p>{accessError ? '暂时无法读取工作台权限' : access === undefined ? '正在读取工作台权限…' : '当前账号没有财富工作台访问权限'}</p>
+          {accessError && <button className="text-accent" onClick={() => window.location.reload()}>重试</button>}
+          {access !== undefined && <a className="text-accent" href="/">返回 Lumina</a>}
+        </div>
+      </div>
+    )
+  }
+
+  const showHistory = allowedTabs.some((tab) => ['fund-qa', 'wealth-kb', 'research', 'wealth-advisor'].includes(tab))
   return (
     <div className="flex h-screen flex-col bg-bg-primary">
       <Header
         onOpenSettings={() => setSettingsOpen(true)}
-        onOpenLogin={() => setLoginOpen(true)}
+        allowedTabs={allowedTabs}
+        username={access.username}
+        onSelectTab={selectTab}
+        showHistory={showHistory}
         onOpenHistory={() => setHistoryOpen(true)}
       />
-      {activeTab === 'fear-greed' ? (
-        <FearGreedPage />
+      {activeTab === 'wealth-pilot' ? (
+        <WealthPilotTab />
+      ) : activeTab === 'fear-greed' ? (
+        <FearGreedPage administrator={access.administrator} />
       ) : (
         <>
           <ChatArea
@@ -388,12 +444,8 @@ export default function App() {
         onClose={() => setHistoryOpen(false)}
         onSelectThread={handleSelectThread}
       />
-      <SettingsPanel isOpen={settingsOpen} onClose={() => setSettingsOpen(false)} />
-      <LoginPanel
-        isOpen={loginOpen}
-        onClose={() => setLoginOpen(false)}
-        onAuthSuccess={handleAuthSuccess}
-      />
+      <SettingsPanel isOpen={settingsOpen} onClose={() => setSettingsOpen(false)}
+        canManageIntegrations={access.administrator && allowedTabs.includes('agent')} />
       <ToastContainer toasts={toasts} onRemove={removeToast} />
     </div>
   )

@@ -63,8 +63,8 @@ function fmt(v: unknown, digits = 2): string {
   return Number.isFinite(n) ? n.toFixed(digits) : String(v)
 }
 
-export default function FearGreedPage() {
-  const { apiKey, addToast } = useChatStore()
+export default function FearGreedPage({ administrator }: { administrator: boolean }) {
+  const { addToast } = useChatStore()
 
   const [date, setDate] = useState<string>(todayStr())
   const [record, setRecord] = useState<FearGreedRecord | null>(null)
@@ -72,11 +72,8 @@ export default function FearGreedPage() {
   const [loading, setLoading] = useState(false)
   const [uploading, setUploading] = useState(false)
   const [error, setError] = useState('')
-  const [frameHeight, setFrameHeight] = useState(1200)
 
-  const iframeRef = useRef<HTMLIFrameElement>(null)
   const fileInputRef = useRef<HTMLInputElement>(null)
-  const didInit = useRef(false)
 
   /** 按日期查询（含 HTML 快照） */
   const loadByDate = useCallback(
@@ -85,7 +82,7 @@ export default function FearGreedPage() {
       setLoading(true)
       setError('')
       try {
-        const rec = await getFearGreedByDate(d, apiKey || undefined, true)
+        const rec = await getFearGreedByDate(d, true)
         setRecord(rec)
         setHtml(rec.html_content || '')
         if (!rec.html_content) setError('该记录未保存 HTML 快照')
@@ -97,17 +94,21 @@ export default function FearGreedPage() {
         setLoading(false)
       }
     },
-    [apiKey],
+    [],
   )
 
   // 首次进入：优先展示最新交易日，无数据则查询今日
   useEffect(() => {
-    if (didInit.current) return
-    didInit.current = true
+    const sharedDate = new URLSearchParams(window.location.search).get('date')
+    if (sharedDate && /^\d{4}-\d{2}-\d{2}$/.test(sharedDate)) {
+      setDate(sharedDate)
+      void loadByDate(sharedDate)
+      return
+    }
     let cancelled = false
     ;(async () => {
       try {
-        const latest = await getLatestFearGreed(apiKey || undefined)
+        const latest = await getLatestFearGreed()
         if (cancelled) return
         setDate(latest.trade_date)
         await loadByDate(latest.trade_date)
@@ -118,30 +119,7 @@ export default function FearGreedPage() {
     return () => {
       cancelled = true
     }
-  }, [apiKey, loadByDate])
-
-  /** 同步 iframe 高度，避免内部滚动条 */
-  const syncFrameHeight = useCallback(() => {
-    const el = iframeRef.current
-    try {
-      const doc = el?.contentDocument
-      if (!doc) return
-      const h = Math.max(
-        doc.documentElement?.scrollHeight || 0,
-        doc.body?.scrollHeight || 0,
-      )
-      if (h > 200) setFrameHeight(h + 24)
-    } catch {
-      /* 跨域场景保持默认高度 */
-    }
-  }, [])
-
-  // HTML 变化后（iframe 渲染完成）再校正一次高度
-  useEffect(() => {
-    if (!html) return
-    const t = setTimeout(syncFrameHeight, 600)
-    return () => clearTimeout(t)
-  }, [html, syncFrameHeight])
+  }, [loadByDate])
 
   /** 上传 Wind 底稿 Excel，计算并生成当日指数后入库 */
   const handleUploadGenerate = useCallback(
@@ -152,7 +130,7 @@ export default function FearGreedPage() {
       setUploading(true)
       setError('')
       try {
-        const res = await uploadFearGreedExcel(file, apiKey || undefined)
+        const res = await uploadFearGreedExcel(file)
         setDate(res.trade_date)
         addToast({
           type: 'success',
@@ -168,7 +146,7 @@ export default function FearGreedPage() {
         setUploading(false)
       }
     },
-    [apiKey, addToast, loadByDate],
+    [addToast, loadByDate],
   )
 
   const [pushing, setPushing] = useState(false)
@@ -181,12 +159,12 @@ export default function FearGreedPage() {
       const params: { trade_date: string; touser?: string; totag?: string } = { trade_date: td }
       const v = pushTarget.trim()
       if (v) params[pushTargetType === 'tag' ? 'totag' : 'touser'] = v
-      const res = await pushFearGreedToWework(params, apiKey || undefined)
+      const res = await pushFearGreedToWework(params)
       addToast({ type: 'success', message: `pushed ${res.trade_date}`, duration: 3000 })
     } catch (e) {
       addToast({ type: 'error', message: e instanceof Error ? e.message : 'push failed', duration: 5000 })
     } finally { setPushing(false) }
-  }, [record, date, apiKey, addToast, pushTarget, pushTargetType])
+  }, [record, date, addToast, pushTarget, pushTargetType])
 
 
   const handleDownloadCsv = useCallback(() => {
@@ -209,10 +187,12 @@ export default function FearGreedPage() {
       addToast({ type: 'info', message: '当前记录没有 HTML 报告', duration: 2500 })
       return
     }
-    const url = URL.createObjectURL(new Blob([html], { type: 'text/html' }))
-    window.open(url, '_blank')
-    setTimeout(() => URL.revokeObjectURL(url), 60000)
-  }, [html, addToast])
+    const url = new URL(window.location.href)
+    url.searchParams.set('tab', 'fear-greed')
+    if (record?.trade_date) url.searchParams.set('date', record.trade_date)
+    window.open(url, '_blank', 'noopener')
+
+  }, [html, record, addToast])
 
   const color = fgiColor(record?.fgi)
   const busy = loading || uploading
@@ -256,6 +236,7 @@ export default function FearGreedPage() {
               查询
             </button>
 
+            {administrator && <>
             <input
               ref={fileInputRef}
               type="file"
@@ -272,6 +253,7 @@ export default function FearGreedPage() {
               {uploading ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Upload className="h-3.5 w-3.5" />}
               上传Excel生成
             </button>
+            </>}
 
             <div className="flex-1" />
 
@@ -301,6 +283,7 @@ export default function FearGreedPage() {
               <ExternalLink className="h-3.5 w-3.5" />
               新窗口
             </button>
+            {administrator && <>
             <div className="glass-light flex items-center gap-1 rounded-lg px-1.5 py-1">
               <select
                 value={pushTargetType}
@@ -328,6 +311,7 @@ export default function FearGreedPage() {
               {pushing ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Send className="h-3.5 w-3.5" />}
               推送企微
             </button>
+            </>}
           </div>
         </section>
 
@@ -406,6 +390,7 @@ export default function FearGreedPage() {
           <section className="glass-card flex flex-col items-center gap-3 rounded-2xl p-8 text-center">
             <AlertCircle className="h-7 w-7 text-text-muted" />
             <div className="text-sm text-text-secondary">{error}</div>
+            {administrator && (
             <button
               onClick={() => fileInputRef.current?.click()}
               disabled={uploading}
@@ -414,6 +399,7 @@ export default function FearGreedPage() {
               {uploading ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Upload className="h-3.5 w-3.5" />}
               上传Excel生成
             </button>
+            )}
           </section>
         )}
 
@@ -433,13 +419,10 @@ export default function FearGreedPage() {
               )}
             </div>
             <iframe
-              ref={iframeRef}
               title="恐惧贪婪指数报告"
               srcDoc={html}
-              onLoad={syncFrameHeight}
-              sandbox="allow-scripts allow-same-origin allow-popups"
-              style={{ height: frameHeight }}
-              className="w-full rounded-xl border border-border bg-white"
+              sandbox="allow-scripts"
+              className="h-[75vh] min-h-[420px] w-full rounded-xl border border-border bg-white"
             />
           </section>
         )}

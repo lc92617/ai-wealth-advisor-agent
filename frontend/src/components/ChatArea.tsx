@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { CheckCircle2, Loader2, Circle, ClipboardList, Search, Lightbulb, Users, ArrowUpRight, Gauge, Bot } from 'lucide-react'
 import { useChatStore } from '../store'
-import { API_BASE } from '../api'
+import { API_BASE, authorizedFetch } from '../api'
 import MessageBubble from './MessageBubble'
 import TypewriterBubble from './TypewriterBubble'
 import RiskQuestionnaire from './RiskQuestionnaire'
@@ -120,7 +120,7 @@ export default function ChatArea({ researchIndustry, researchHorizon, onIndustry
   // 加载客户画像
   useEffect(() => {
     if (activeTab === 'wealth-advisor') {
-      fetch(`${API_BASE}/customers/${customerId}`)
+      authorizedFetch(`${API_BASE}/customers/${encodeURIComponent(customerId)}`)
         .then((r) => r.ok ? r.json() : null)
         .then(setCustomerProfile)
         .catch(() => setCustomerProfile(null))
@@ -131,7 +131,7 @@ export default function ChatArea({ researchIndustry, researchHorizon, onIndustry
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' })
   }, [messages, isLoading, researchStages, typewriterText, typewriterActive])
 
-  const guide = SCENE_GUIDES[activeTab]
+  const guide = SCENE_GUIDES[activeTab === 'wealth-pilot' ? 'fear-greed' : activeTab]
   const GuideIcon = guide.icon
   const industries = ['综合', '新能源', '人工智能', '消费', '医药', '半导体', '金融科技', '高端制造']
   const horizons = ['短期', '中期', '长期']

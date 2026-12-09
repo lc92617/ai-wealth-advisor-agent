@@ -2,33 +2,54 @@
 export const API_BASE = `${import.meta.env.BASE_URL}api/v1`
 const DEFAULT_TIMEOUT = 600000 // 默认请求超时 600秒（10分钟），与后端request_timeout对齐
 
-// ========== 认证管理 ==========
+const TOKEN_KEY = 'lumina_token'
+export const ACCESS_CHANGED = 'wealth-advisor-access-changed'
 
-const TOKEN_KEY = 'wealth_advisor_tokens'
-
-interface TokenStore {
-  accessToken: string
-  refreshToken: string
-  expiresAt: number // 过期时间戳
+export interface WorkspaceAccess {
+  userId: string
+  tenantId: string
+  username: string
+  tabs: string[]
+  administrator: boolean
 }
 
-let _tokenStore: TokenStore | null = null
-
-function getTokenStore(): TokenStore | null {
-  if (_tokenStore) return _tokenStore
-  try {
-    const raw = localStorage.getItem(TOKEN_KEY)
-    if (raw) {
-      _tokenStore = JSON.parse(raw)
-      return _tokenStore
-    }
-  } catch { /* ignore */ }
-  return null
+export function signIn() {
+  const destination = window.location.pathname + window.location.search
+  window.location.replace('/login?redirect=' + encodeURIComponent(destination))
 }
 
-function setTokenStore(store: TokenStore) {
-  _tokenStore = store
-  localStorage.setItem(TOKEN_KEY, JSON.stringify(store))
+export async function authorizedFetch(url: string, options: RequestInit = {}): Promise<Response> {
+  if (new URL(url, window.location.origin).origin !== window.location.origin) {
+    throw new Error('应用请求必须使用 Lumina 同域地址')
+  }
+  const token = localStorage.getItem(TOKEN_KEY)
+  if (!token) {
+    signIn()
+    throw new Error('请先登录 Lumina')
+  }
+  const headers = new Headers(options.headers)
+  headers.set('Authorization', `Bearer ${token}`)
+  const response = await fetch(url, { ...options, headers })
+  if (response.status === 401 && localStorage.getItem(TOKEN_KEY) === token) {
+    localStorage.removeItem(TOKEN_KEY)
+    signIn()
+  } else if (response.status === 403 && !url.endsWith('/api/access')) {
+    window.dispatchEvent(new Event(ACCESS_CHANGED))
+  }
+  return response
+}
+
+export async function getWorkspaceAccess(signal: AbortSignal): Promise<WorkspaceAccess | null> {
+  const res = await authorizedFetch(`${import.meta.env.BASE_URL}api/access`, { signal })
+  if (res.status === 403) return null
+  if (!res.ok) throw new Error(`HTTP ${res.status}`)
+  const payload = await res.json()
+  if (payload.code !== 200 || !Array.isArray(payload.data?.tabs)) throw new Error('工作台授权数据无效')
+  return payload.data
+}
+
+function getHeaders(): HeadersInit {
+  return { 'Content-Type': 'application/json' }
 }
 
 /**
@@ -44,138 +65,11 @@ async function fetchWithTimeout(url: string, options: RequestInit = {}, timeout:
   }
   const timeoutId = setTimeout(() => controller.abort(new Error('请求超时')), timeout)
   try {
-    const response = await fetch(url, { ...options, signal: controller.signal })
+    const response = await authorizedFetch(url, { ...options, signal: controller.signal })
     return response
   } finally {
     clearTimeout(timeoutId)
   }
-}
-
-function clearTokenStore() {
-  _tokenStore = null
-  localStorage.removeItem(TOKEN_KEY)
-}
-
-export function getAccessToken(): string | null {
-  const store = getTokenStore()
-  if (!store || Date.now() > store.expiresAt) {
-    return null
-  }
-  return store.accessToken
-}
-
-function getHeaders(apiKey?: string): HeadersInit {
-  const headers: HeadersInit = {
-    'Content-Type': 'application/json',
-  }
-  const token = getAccessToken()
-  if (token) {
-    headers['Authorization'] = `Bearer ${token}`
-  } else if (apiKey) {
-    headers['X-API-Key'] = apiKey
-  }
-  return headers
-}
-
-// ========== 认证API ==========
-
-export interface AuthUser {
-  id: number
-  username: string
-  display_name: string
-}
-
-export interface AuthResponse {
-  access_token: string
-  refresh_token: string
-  token_type: string
-  user: AuthUser
-}
-
-export async function register(
-  username: string,
-  password: string,
-  displayName: string = '',
-): Promise<AuthResponse> {
-  const res = await fetchWithTimeout(`${API_BASE}/auth/register`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ username, password, display_name: displayName }),
-  })
-  if (!res.ok) {
-    const err = await res.json().catch(() => ({ detail: '注册失败' }))
-    throw new Error(err.detail || `HTTP ${res.status}`)
-  }
-  const data: AuthResponse = await res.json()
-  // 存储token，设定过期时间（2小时减去5分钟缓冲）
-  setTokenStore({
-    accessToken: data.access_token,
-    refreshToken: data.refresh_token,
-    expiresAt: Date.now() + (2 * 60 - 5) * 60 * 1000,
-  })
-  return data
-}
-
-export async function login(username: string, password: string): Promise<AuthResponse> {
-  const res = await fetchWithTimeout(`${API_BASE}/auth/login`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ username, password }),
-  })
-  if (!res.ok) {
-    const err = await res.json().catch(() => ({ detail: '登录失败' }))
-    throw new Error(err.detail || `HTTP ${res.status}`)
-  }
-  const data: AuthResponse = await res.json()
-  setTokenStore({
-    accessToken: data.access_token,
-    refreshToken: data.refresh_token,
-    expiresAt: Date.now() + (2 * 60 - 5) * 60 * 1000,
-  })
-  return data
-}
-
-export async function refreshAccessToken(): Promise<AuthResponse | null> {
-  const store = getTokenStore()
-  if (!store?.refreshToken) return null
-  try {
-    const res = await fetchWithTimeout(`${API_BASE}/auth/refresh`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ refresh_token: store.refreshToken }),
-    })
-    if (!res.ok) {
-      clearTokenStore()
-      return null
-    }
-    const data: AuthResponse = await res.json()
-    setTokenStore({
-      accessToken: data.access_token,
-      refreshToken: data.refresh_token,
-      expiresAt: Date.now() + (2 * 60 - 5) * 60 * 1000,
-    })
-    return data
-  } catch {
-    return null
-  }
-}
-
-export async function getCurrentUser(): Promise<AuthUser | null> {
-  const token = getAccessToken()
-  if (!token) return null
-  try {
-    const res = await fetchWithTimeout(`${API_BASE}/auth/me`, {
-      headers: { 'Authorization': `Bearer ${token}` },
-    })
-    if (!res.ok) return null
-    return res.json()
-  } catch {
-    return null
-  }
-}
-
-export function logout() {
-  clearTokenStore()
 }
 
 // ========== 业务API ==========
@@ -207,10 +101,10 @@ export interface WealthKBResponse {
   sources?: Array<Record<string, unknown>>
 }
 
-export async function fundQA(query: string, threadId?: string, apiKey?: string, signal?: AbortSignal): Promise<FundQAResponse> {
+export async function fundQA(query: string, threadId?: string, signal?: AbortSignal): Promise<FundQAResponse> {
   const res = await fetchWithTimeout(`${API_BASE}/fund-qa`, {
     method: 'POST',
-    headers: getHeaders(apiKey),
+    headers: getHeaders(),
     body: JSON.stringify({ query, thread_id: threadId || null }),
     signal,
   })
@@ -226,12 +120,11 @@ export async function research(
   industry: string = '综合',
   horizon: string = '中期',
   threadId?: string,
-  apiKey?: string,
   signal?: AbortSignal,
 ): Promise<ResearchResponse> {
   const res = await fetchWithTimeout(`${API_BASE}/research`, {
     method: 'POST',
-    headers: getHeaders(apiKey),
+    headers: getHeaders(),
     body: JSON.stringify({ topic, industry, horizon, thread_id: threadId || null }),
     signal,
   })
@@ -246,12 +139,11 @@ export async function wealthAdvisor(
   query: string,
   customerId: string = 'customer1',
   threadId?: string,
-  apiKey?: string,
   signal?: AbortSignal,
 ): Promise<WealthAdvisorResponse> {
   const res = await fetchWithTimeout(`${API_BASE}/wealth-advisor`, {
     method: 'POST',
-    headers: getHeaders(apiKey),
+    headers: getHeaders(),
     body: JSON.stringify({ query, customer_id: customerId, thread_id: threadId }),
     signal,
   })
@@ -265,12 +157,11 @@ export async function wealthAdvisor(
 export async function wealthKB(
   query: string,
   threadId?: string,
-  apiKey?: string,
   signal?: AbortSignal,
 ): Promise<WealthKBResponse> {
   const res = await fetchWithTimeout(`${API_BASE}/wealth-kb`, {
     method: 'POST',
-    headers: getHeaders(apiKey),
+    headers: getHeaders(),
     body: JSON.stringify({ query, thread_id: threadId || null }),
     signal,
   })
@@ -287,7 +178,6 @@ export async function researchStream(
   industry: string = '综合',
   horizon: string = '中期',
   threadId?: string,
-  apiKey?: string,
   onStage?: (stage: string, name: string, message: string) => void,
   onStageDone?: (stage: string, name: string, summary: string) => void,
   onComplete?: (report: string) => void,
@@ -297,10 +187,6 @@ export async function researchStream(
   const params = new URLSearchParams({ topic, industry, horizon })
   if (threadId) {
     params.set('thread_id', threadId)
-  }
-  const headers: HeadersInit = {}
-  if (apiKey) {
-    headers['X-API-Key'] = apiKey
   }
   const url = `${API_BASE}/research/stream?${params}`
 
@@ -312,7 +198,7 @@ export async function researchStream(
   }
 
   try {
-    const response = await fetch(url, { headers, signal: controller.signal })
+    const response = await authorizedFetch(url, { signal: controller.signal })
     if (!response.ok) {
       throw new Error(`HTTP ${response.status}`)
     }
@@ -357,7 +243,7 @@ export async function researchStream(
 
 /** 加载历史对话线程的消息列表 */
 export async function loadThreadMessages(threadId: string): Promise<Array<{ role: string; content: string }>> {
-  const res = await fetchWithTimeout(`${API_BASE}/conversations/${threadId}`)
+  const res = await fetchWithTimeout(`${API_BASE}/conversations/${encodeURIComponent(threadId)}`)
   if (!res.ok) {
     throw new Error(`HTTP ${res.status}`)
   }
@@ -374,17 +260,6 @@ export interface ChatStreamHandlers {
   onMode?: (mode: string) => void
 }
 
-function buildChatStreamHeaders(apiKey?: string): HeadersInit {
-  const headers: HeadersInit = {}
-  const token = getAccessToken()
-  if (token) {
-    headers['Authorization'] = `Bearer ${token}`
-  } else if (apiKey) {
-    headers['X-API-Key'] = apiKey
-  }
-  return headers
-}
-
 /**
  * 通用 SSE 流式消费：
  * - 逐行解析 `data: {json}`，支持 chunk / mode / done / error 事件
@@ -393,7 +268,6 @@ function buildChatStreamHeaders(apiKey?: string): HeadersInit {
 async function consumeChatStream(
   url: string,
   handlers: ChatStreamHandlers,
-  apiKey?: string,
   signal?: AbortSignal,
 ): Promise<void> {
   const controller = new AbortController()
@@ -404,8 +278,7 @@ async function consumeChatStream(
   }
 
   try {
-    const response = await fetch(url, {
-      headers: buildChatStreamHeaders(apiKey),
+    const response = await authorizedFetch(url, {
       signal: controller.signal,
     })
     if (!response.ok) {
@@ -456,26 +329,24 @@ async function consumeChatStream(
 export async function fundQAStream(
   query: string,
   threadId?: string,
-  apiKey?: string,
   handlers?: ChatStreamHandlers,
   signal?: AbortSignal,
 ): Promise<void> {
   const params = new URLSearchParams({ query })
   if (threadId) params.set('thread_id', threadId)
-  return consumeChatStream(`${API_BASE}/fund-qa/stream?${params}`, handlers || {}, apiKey, signal)
+  return consumeChatStream(`${API_BASE}/fund-qa/stream?${params}`, handlers || {}, signal)
 }
 
 /** 财富知识库问答流式接口（SSE） */
 export async function wealthKBStream(
   query: string,
   threadId?: string,
-  apiKey?: string,
   handlers?: ChatStreamHandlers,
   signal?: AbortSignal,
 ): Promise<void> {
   const params = new URLSearchParams({ query })
   if (threadId) params.set('thread_id', threadId)
-  return consumeChatStream(`${API_BASE}/wealth-kb/stream?${params}`, handlers || {}, apiKey, signal)
+  return consumeChatStream(`${API_BASE}/wealth-kb/stream?${params}`, handlers || {}, signal)
 }
 
 /** 财富顾问流式接口（SSE） */
@@ -483,13 +354,12 @@ export async function wealthAdvisorStream(
   query: string,
   customerId = 'customer1',
   threadId?: string,
-  apiKey?: string,
   handlers?: ChatStreamHandlers,
   signal?: AbortSignal,
 ): Promise<void> {
   const params = new URLSearchParams({ query, customer_id: customerId })
   if (threadId) params.set('thread_id', threadId)
-  return consumeChatStream(`${API_BASE}/wealth-advisor/stream?${params}`, handlers || {}, apiKey, signal)
+  return consumeChatStream(`${API_BASE}/wealth-advisor/stream?${params}`, handlers || {}, signal)
 }
 
 /* ========== 智能体 Agent 对话（SSE，agent-server:8003） ========== */
@@ -517,7 +387,6 @@ export interface AgentStreamHandlers {
 export async function agentChatStream(
   message: string,
   sessionId?: string,
-  apiKey?: string,
   handlers?: AgentStreamHandlers,
   signal?: AbortSignal,
 ): Promise<void> {
@@ -529,12 +398,9 @@ export async function agentChatStream(
   }
 
   try {
-    const response = await fetch(`${AGENT_API_BASE}/chat`, {
+    const response = await authorizedFetch(`${AGENT_API_BASE}/chat`, {
       method: 'POST',
-      headers: {
-        ...buildChatStreamHeaders(apiKey),
-        'Content-Type': 'application/json',
-      },
+      headers: getHeaders(),
       body: JSON.stringify({ message, session_id: sessionId || undefined }),
       signal: controller.signal,
     })
@@ -603,10 +469,10 @@ export async function agentChatStream(
 }
 
 /** 停止智能体生成（显式停止；断开 SSE 连接时服务端也会自动中止） */
-export async function stopAgentChat(sessionId: string, apiKey?: string): Promise<void> {
+export async function stopAgentChat(sessionId: string): Promise<void> {
   await fetchWithTimeout(`${AGENT_API_BASE}/chat/stop`, {
     method: 'POST',
-    headers: getHeaders(apiKey),
+    headers: getHeaders(),
     body: JSON.stringify({ session_id: sessionId }),
   })
 }
@@ -650,11 +516,10 @@ export interface IntegrationTestResult {
 async function integrationRequest<T>(
   path: string,
   options: RequestInit = {},
-  apiKey?: string,
 ): Promise<T> {
   const res = await fetchWithTimeout(`${API_BASE}/integrations${path}`, {
     ...options,
-    headers: getHeaders(apiKey),
+    headers: getHeaders(),
   })
   if (!res.ok) {
     const err = await res.json().catch(() => ({ detail: `HTTP ${res.status}` }))
@@ -664,68 +529,62 @@ async function integrationRequest<T>(
 }
 
 /** 集成列表 */
-export async function listIntegrations(apiKey?: string): Promise<AgentIntegration[]> {
-  return integrationRequest<AgentIntegration[]>('', {}, apiKey)
+export async function listIntegrations(): Promise<AgentIntegration[]> {
+  return integrationRequest<AgentIntegration[]>('', {})
 }
 
 /** 创建集成 */
 export async function createIntegration(
   payload: IntegrationUpsertPayload,
-  apiKey?: string,
 ): Promise<AgentIntegration> {
   return integrationRequest<AgentIntegration>('', {
     method: 'POST',
     body: JSON.stringify(payload),
-  }, apiKey)
+  })
 }
 
 /** 更新集成（配置变更会清除测试状态，新会话生效） */
 export async function updateIntegration(
   name: string,
   payload: IntegrationUpsertPayload,
-  apiKey?: string,
 ): Promise<AgentIntegration> {
   return integrationRequest<AgentIntegration>(`/${encodeURIComponent(name)}`, {
     method: 'PUT',
     body: JSON.stringify(payload),
-  }, apiKey)
+  })
 }
 
 /** 快速启停集成（新会话生效） */
 export async function toggleIntegration(
   name: string,
   enabled: boolean,
-  apiKey?: string,
 ): Promise<void> {
   await integrationRequest(
     `/${encodeURIComponent(name)}/enabled?enabled=${enabled}`,
     { method: 'PATCH' },
-    apiKey,
   )
 }
 
 /** 删除集成 */
-export async function deleteIntegration(name: string, apiKey?: string): Promise<void> {
-  await integrationRequest(`/${encodeURIComponent(name)}`, { method: 'DELETE' }, apiKey)
+export async function deleteIntegration(name: string): Promise<void> {
+  await integrationRequest(`/${encodeURIComponent(name)}`, { method: 'DELETE' })
 }
 
 /** 批量导入标准 mcpServers 格式（Claude Desktop / Cursor 通用格式） */
 export async function importIntegrations(
   mcpServers: Record<string, unknown>,
   overwrite = false,
-  apiKey?: string,
 ): Promise<{ imported: string[]; skipped: string[]; errors: string[] }> {
   return integrationRequest('/import', {
     method: 'POST',
     body: JSON.stringify({ mcp_servers: mcpServers, overwrite }),
-  }, apiKey)
+  })
 }
 
 /** 导出 MCP 集成为标准 mcpServers 格式 */
 export async function exportIntegrations(
-  apiKey?: string,
 ): Promise<{ mcpServers: Record<string, unknown> }> {
-  return integrationRequest('/export', {}, apiKey)
+  return integrationRequest('/export', {})
 }
 
 /**
@@ -736,11 +595,10 @@ export async function testIntegration(
   name: string,
   type: 'http' | 'mcp',
   config: Record<string, unknown>,
-  apiKey?: string,
 ): Promise<IntegrationTestResult> {
   const res = await fetchWithTimeout(`${AGENT_API_BASE}/integrations/test`, {
     method: 'POST',
-    headers: getHeaders(apiKey),
+    headers: getHeaders(),
     body: JSON.stringify({ name, type, config }),
   })
   if (!res.ok) {
@@ -829,13 +687,12 @@ export interface PushWeworkResult {
 /** 按交易日查询恐惧贪婪指数；includeContent=true 时一并返回 HTML/CSV 全文 */
 export async function getFearGreedByDate(
   tradeDate: string,
-  apiKey?: string,
   includeContent = false,
 ): Promise<FearGreedRecord> {
   const params = new URLSearchParams({ include_content: String(includeContent) })
   const res = await fetchWithTimeout(
     `${API_BASE}/fear-greed/${encodeURIComponent(tradeDate)}?${params}`,
-    { headers: getHeaders(apiKey) },
+    { headers: getHeaders() },
   )
   if (!res.ok) {
     const err = await res.json().catch(() => ({ detail: `HTTP ${res.status}` }))
@@ -845,9 +702,9 @@ export async function getFearGreedByDate(
 }
 
 /** 获取最新交易日的恐惧贪婪指数 */
-export async function getLatestFearGreed(apiKey?: string): Promise<FearGreedRecord> {
+export async function getLatestFearGreed(): Promise<FearGreedRecord> {
   const res = await fetchWithTimeout(`${API_BASE}/fear-greed/latest`, {
-    headers: getHeaders(apiKey),
+    headers: getHeaders(),
   })
   if (!res.ok) {
     const err = await res.json().catch(() => ({ detail: `HTTP ${res.status}` }))
@@ -858,14 +715,13 @@ export async function getLatestFearGreed(apiKey?: string): Promise<FearGreedReco
 
 /** 生成当日恐惧贪婪指数并入库（不落地本地文件） */
 export async function generateFearGreed(
-  apiKey?: string,
   dataXlsx?: string,
 ): Promise<FearGreedGenerateResult> {
   const res = await fetchWithTimeout(
     `${API_BASE}/fear-greed/generate`,
     {
       method: 'POST',
-      headers: getHeaders(apiKey),
+      headers: getHeaders(),
       body: JSON.stringify({ data_xlsx: dataXlsx || null }),
     },
     DEFAULT_TIMEOUT,
@@ -881,21 +737,13 @@ export async function generateFearGreed(
 /** 上传 Wind 底稿 Excel，计算并生成当日恐惧贪婪指数并入库 */
 export async function uploadFearGreedExcel(
   file: File,
-  apiKey?: string,
 ): Promise<FearGreedGenerateResult> {
   const form = new FormData()
   form.append('file', file)
   // FormData 不能手动设置 Content-Type，需保留浏览器自动生成的 multipart boundary
-  const headers: Record<string, string> = {}
-  const token = getAccessToken()
-  if (token) {
-    headers['Authorization'] = `Bearer ${token}`
-  } else if (apiKey) {
-    headers['X-API-Key'] = apiKey
-  }
   const res = await fetchWithTimeout(
     `${API_BASE}/fear-greed/upload-generate`,
-    { method: 'POST', headers, body: form },
+    { method: 'POST', body: form },
     DEFAULT_TIMEOUT,
   )
   if (!res.ok) {
@@ -909,11 +757,10 @@ export async function uploadFearGreedExcel(
 /** push to wework */
 export async function pushFearGreedToWework(
   params: PushWeworkParams,
-  apiKey?: string,
 ): Promise<PushWeworkResult> {
   const res = await fetchWithTimeout(
     `${API_BASE}/fear-greed/push-wework`,
-    { method: 'POST', headers: getHeaders(apiKey), body: JSON.stringify(params) },
+    { method: 'POST', headers: getHeaders(), body: JSON.stringify(params) },
     DEFAULT_TIMEOUT,
   )
   if (!res.ok) {

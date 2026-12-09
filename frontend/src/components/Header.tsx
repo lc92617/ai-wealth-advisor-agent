@@ -1,25 +1,29 @@
 import { useEffect, useRef } from 'react'
-import { Cpu, Plus, Sun, Moon, Settings, LogIn, User, History } from 'lucide-react'
+import { Cpu, Plus, Sun, Moon, Settings, User, History } from 'lucide-react'
 import { useChatStore, type TabType } from '../store'
-import { logout } from '../api'
 
-const tabs: { key: TabType; label: string; icon: string }[] = [
+export const tabs: { key: TabType; label: string; icon: string }[] = [
   { key: 'agent', label: '智能体', icon: '🤖' },
   { key: 'fund-qa', label: '投顾助手', icon: '💼' },
   { key: 'wealth-kb', label: '财富智库', icon: '📚' },
   { key: 'research', label: '投研分析', icon: '🔬' },
   { key: 'wealth-advisor', label: '财富顾问', icon: '💎' },
   { key: 'fear-greed', label: '恐贪指数', icon: '📈' },
+  { key: 'wealth-pilot', label: 'Wealth Pilot', icon: '📊' },
 ]
 
 interface Props {
   onOpenSettings: () => void
-  onOpenLogin: () => void
+  allowedTabs: TabType[]
+  username: string
+  onSelectTab: (tab: TabType) => void
+  showHistory: boolean
   onOpenHistory: () => void
 }
 
-export default function Header({ onOpenSettings, onOpenLogin, onOpenHistory }: Props) {
-  const { activeTab, setActiveTab, newThread, messages, theme, toggleTheme, authUser, setAuthUser } = useChatStore()
+export default function Header({ onOpenSettings, allowedTabs, username, onSelectTab, showHistory, onOpenHistory }: Props) {
+  const { activeTab, newThread, messages, theme, toggleTheme } = useChatStore()
+  const visibleTabs = tabs.filter(({ key }) => allowedTabs.includes(key))
   const navRef = useRef<HTMLElement>(null)
 
   // 切换Tab时自动将激活项滑动到可视区域
@@ -38,7 +42,7 @@ export default function Header({ onOpenSettings, onOpenLogin, onOpenHistory }: P
 
   return (
     <header className="glass-heavy sticky top-0 z-50 border-b border-white/30">
-      <div className="mx-auto flex h-16 max-w-4xl items-center justify-between gap-3 px-5">
+      <div className="mx-auto flex h-16 max-w-7xl items-center justify-between gap-3 px-5">
         {/* Logo区域 */}
         <div className="flex shrink-0 items-center gap-3">
           <div className="glass-light flex h-9 w-9 items-center justify-center rounded-lg">
@@ -52,14 +56,14 @@ export default function Header({ onOpenSettings, onOpenLogin, onOpenHistory }: P
           </div>
         </div>
 
-        <div className="flex min-w-0 flex-1 items-center justify-end gap-2 sm:flex-none">
+        <div className="flex min-w-0 flex-1 items-center justify-end gap-2">
           {/* PC端导航标签 - 可横向滑动 */}
           <nav ref={navRef} className="glass-light tab-scroll relative hidden min-w-0 overflow-x-auto rounded-xl p-1 sm:block">
             <div className="flex gap-1">
-              {tabs.map((tab) => (
+              {visibleTabs.map((tab) => (
                 <button
                   key={tab.key}
-                  onClick={() => setActiveTab(tab.key)}
+                  onClick={() => onSelectTab(tab.key)}
                   data-active={activeTab === tab.key}
                   className={`tab-item flex shrink-0 items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-sm font-medium transition-all duration-200 ${
                     activeTab === tab.key
@@ -77,10 +81,10 @@ export default function Header({ onOpenSettings, onOpenLogin, onOpenHistory }: P
           {/* 移动端Tab下拉 */}
           <select
             value={activeTab}
-            onChange={(e) => setActiveTab(e.target.value as TabType)}
+            onChange={(e) => onSelectTab(e.target.value as TabType)}
             className="glass-light rounded-lg px-2.5 py-1.5 text-xs text-text-primary border border-border focus:outline-none sm:hidden"
           >
-            {tabs.map((t) => (
+            {visibleTabs.map((t) => (
               <option key={t.key} value={t.key}>{t.icon} {t.label}</option>
             ))}
           </select>
@@ -98,7 +102,7 @@ export default function Header({ onOpenSettings, onOpenLogin, onOpenHistory }: P
 
           {/* 右侧功能区 */}
           <div className="flex items-center gap-1.5">
-            {/* 对话历史 */}
+            {showHistory && (
             <button
               onClick={onOpenHistory}
               className="glass-light flex items-center justify-center rounded-lg w-8 h-8 text-text-secondary hover:text-text-primary transition-colors"
@@ -106,6 +110,7 @@ export default function Header({ onOpenSettings, onOpenLogin, onOpenHistory }: P
             >
               <History className="h-4 w-4" />
             </button>
+            )}
 
             {/* 暗色模式切换 */}
             <button
@@ -129,28 +134,10 @@ export default function Header({ onOpenSettings, onOpenLogin, onOpenHistory }: P
               <Settings className="h-4 w-4" />
             </button>
 
-            {/* 用户状态 */}
-            {authUser ? (
-              <button
-                onClick={() => {
-                  logout()
-                  setAuthUser(null)
-                }}
-                className="glass-light flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs text-text-secondary hover:text-text-primary transition-colors"
-                title={`当前用户: ${authUser.display_name || authUser.username}（点击退出）`}
-              >
-                <User className="h-3.5 w-3.5" />
-                <span className="max-w-[60px] truncate">{authUser.display_name || authUser.username}</span>
-              </button>
-            ) : (
-              <button
-                onClick={onOpenLogin}
-                className="glass-light flex items-center justify-center rounded-lg w-8 h-8 text-text-secondary hover:text-accent transition-colors"
-                title="登录 / 注册"
-              >
-                <LogIn className="h-4 w-4" />
-              </button>
-            )}
+            <a href="/" title="返回 Lumina" className="glass-light flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs text-text-secondary hover:text-text-primary">
+              <User className="h-3.5 w-3.5" />
+              <span className="max-w-[60px] truncate">{username}</span>
+            </a>
           </div>
         </div>
       </div>

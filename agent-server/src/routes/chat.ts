@@ -12,8 +12,11 @@ import {
   InvalidSessionIdError,
   SessionBusyError,
   SessionForbiddenError,
+  DatabaseUnavailableError,
   type PoolEntry,
 } from '../session-pool.js';
+import { config } from '../config.js';
+import { isAbortRequested, CacheUnavailableError } from '../redis.js';
 import { PiEventConverter, encodeSse } from '../sse.js';
 
 /** 单条消息长度上限 */
@@ -26,6 +29,10 @@ function extractAuthHeader(req: Request): string | undefined {
   const key = req.headers['x-api-key'];
   if (typeof key === 'string' && key) return `X-API-Key: ${key}`;
   return undefined;
+}
+
+function managedIdentity(req: Request): string | undefined {
+  return config.proxyKey ? `lumina:${req.get('X-Tenant-Id')}:${req.get('X-User-Id')}` : undefined;
 }
 
 export function createAgentRouter(pool: SessionPool): Router {
@@ -50,7 +57,7 @@ export function createAgentRouter(pool: SessionPool): Router {
     // 获取/创建会话（SSE 开始前完成校验，错误以 JSON 返回）
     let entry: PoolEntry;
     try {
-      entry = await pool.acquire(sessionId, authHeader);
+      entry = await pool.acquire(sessionId, authHeader, managedIdentity(req));
     } catch (err) {
       if (err instanceof SessionBusyError) {
         res.status(409).json({ detail: err.message });
@@ -62,6 +69,16 @@ export function createAgentRouter(pool: SessionPool): Router {
       }
       if (err instanceof InvalidSessionIdError) {
         res.status(400).json({ detail: err.message });
+        return;
+      }
+      if (err instanceof DatabaseUnavailableError) {
+        // 无状态架构强依赖会话持久化数据库
+        res.status(503).json({ detail: err.message });
+        return;
+      }
+      if (err instanceof CacheUnavailableError) {
+        // 无状态架构强依赖 Redis（热缓存与分布式锁）
+        res.status(503).json({ detail: err.message });
         return;
       }
       console.error('[chat] 会话获取失败:', err instanceof Error ? err.message : err);
@@ -93,10 +110,22 @@ export function createAgentRouter(pool: SessionPool): Router {
       }
     });
 
-    // SSE 保活注释行（长工具调用期间防代理超时；前端按行解析时自动忽略）
+    // SSE 保活注释行（长工具调用期间防代理超时；前端按行解析时自动忽略）；
+    // 同时轮询跨节点中止标志（其他节点的 stop 请求置位后 15 秒内生效）
     const keepAlive = setInterval(() => {
       if (!res.writableEnded && !res.destroyed) {
         res.write(': keepalive\n\n');
+      }
+      if (!finished) {
+        isAbortRequested(entry.sessionId)
+          .then((requested) => {
+            if (requested && !finished) {
+              entry.session.abort().catch(() => {});
+            }
+          })
+          .catch(() => {
+            // DB 异常时跳过本次轮询，保活不受影响
+          });
       }
     }, 15_000);
 
@@ -123,7 +152,7 @@ export function createAgentRouter(pool: SessionPool): Router {
         converter.markDoneSent();
         write(encodeSse({ event: 'done' }));
       }
-      pool.release(entry.sessionId);
+      pool.release(entry.sessionId).catch(() => {});
       console.log(
         `[chat] session=${entry.sessionId} 耗时=${Date.now() - startedAt}ms 第${entry.promptCount}轮`,
       );
@@ -139,7 +168,7 @@ export function createAgentRouter(pool: SessionPool): Router {
       res.status(400).json({ detail: 'session_id 不能为空' });
       return;
     }
-    const stopped = await pool.abort(body.session_id.trim());
+    const stopped = await pool.abort(body.session_id.trim(), managedIdentity(req));
     res.json({ stopped });
   });
 
