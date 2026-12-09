@@ -17,6 +17,8 @@ import { SessionPool } from './session-pool.js';
 import { createAgentRouter } from './routes/chat.js';
 import { createIntegrationsRouter } from './routes/integrations.js';
 import { mcpManager } from './integrations.js';
+import { checkDbConnection, closePool, ensureTables } from './db.js';
+import { checkRedisConnection, closeRedis } from './redis.js';
 
 const app = express();
 app.use(express.json({ limit: '1mb' }));
@@ -45,6 +47,8 @@ interface HealthStatus {
   piRuntime: boolean;
   modelResolved: boolean;
   backendReachable: boolean;
+  dbReachable: boolean;
+  redisReachable: boolean;
   llmConfigured: boolean;
   timestamp: string;
 }
@@ -56,6 +60,8 @@ app.get('/api/agent/health', async (_req, res) => {
     piRuntime: false,
     modelResolved: false,
     backendReachable: false,
+    dbReachable: false,
+    redisReachable: false,
     llmConfigured: Boolean(config.llmApiKey),
     timestamp: new Date().toISOString(),
   };
@@ -81,12 +87,20 @@ app.get('/api/agent/health', async (_req, res) => {
     // 后端不可达时降级标记
   }
 
-  status.status =
-    status.piRuntime && status.modelResolved
-      ? status.backendReachable
-        ? 'ok'
-        : 'degraded'
-      : 'error';
+  // 会话持久化数据库连通性（无状态架构强依赖：不可达 → error）
+  status.dbReachable = await checkDbConnection();
+
+  // Redis 连通性（热缓存与分布式锁强依赖：不可达 → error）
+  status.redisReachable = await checkRedisConnection();
+
+  // DB / Redis 任一不可达 = error（chat 将 503）；均可达但后端不可达 = degraded
+  if (!status.dbReachable || !status.redisReachable) {
+    status.status = 'error';
+  } else if (status.piRuntime && status.modelResolved) {
+    status.status = status.backendReachable ? 'ok' : 'degraded';
+  } else {
+    status.status = 'error';
+  }
 
   res.status(status.status === 'error' ? 503 : 200).json(status);
 });
@@ -102,22 +116,58 @@ app.use('/api/agent/integrations', createIntegrationsRouter());
 
 // ========== 启动 ==========
 
-const server = app.listen(config.port, () => {
-  console.log(`[agent-server] listening on :${config.port}`);
-  console.log(`[agent-server] backend: ${config.backendUrl}`);
-  console.log(`[agent-server] model: ${config.llmModelName} @ ${config.llmBaseUrl}`);
-  if (!config.llmApiKey) {
-    console.warn('[agent-server] LLM_API_KEY 未配置，agent 将无法调用模型');
+async function main() {
+  // 会话持久化数据库初始化（幂等建表；无状态架构强依赖，失败则退出）
+  try {
+    await ensureTables();
+    console.log(
+      `[agent-server] db: ${config.obHost}:${config.obPort}/${config.obDatabase}（表结构就绪）`,
+    );
+  } catch (err) {
+    console.error(
+      '[agent-server] 数据库初始化失败（无状态部署强依赖会话持久化，请检查 OB_* 配置）:',
+      err instanceof Error ? err.message : err,
+    );
+    process.exit(1);
   }
-});
 
-// 优雅退出
-function shutdown() {
-  console.log('[agent-server] shutting down...');
-  pool.dispose();
-  mcpManager.closeAll();
-  server.close(() => process.exit(0));
-  setTimeout(() => process.exit(1), 5000).unref();
+  // Redis 探活（热缓存与分布式锁强依赖，失败则退出）
+  if (!(await checkRedisConnection())) {
+    console.error(
+      '[agent-server] Redis 连接失败（会话热缓存与分布式锁强依赖，请检查 REDIS_URL 配置）:',
+      config.redisUrl,
+    );
+    process.exit(1);
+  }
+  console.log(`[agent-server] redis: ${config.redisUrl}（热缓存与分布式锁就绪）`);
+
+  const server = app.listen(config.port, () => {
+    console.log(`[agent-server] listening on :${config.port}`);
+    console.log(`[agent-server] backend: ${config.backendUrl}`);
+    console.log(`[agent-server] model: ${config.llmModelName} @ ${config.llmBaseUrl}`);
+    console.log(`[agent-server] node: ${config.nodeId}（跨节点锁归属）`);
+    if (!config.llmApiKey) {
+      console.warn('[agent-server] LLM_API_KEY 未配置，agent 将无法调用模型');
+    }
+  });
+
+  // 优雅退出
+  function shutdown() {
+    console.log('[agent-server] shutting down...');
+    pool.dispose();
+    mcpManager.closeAll();
+    server.close(() => {
+      closePool()
+        .finally(() => closeRedis())
+        .finally(() => process.exit(0));
+    });
+    setTimeout(() => process.exit(1), 5000).unref();
+  }
+  process.on('SIGINT', shutdown);
+  process.on('SIGTERM', shutdown);
 }
-process.on('SIGINT', shutdown);
-process.on('SIGTERM', shutdown);
+
+main().catch((err) => {
+  console.error('[agent-server] 启动失败:', err instanceof Error ? err.message : err);
+  process.exit(1);
+});

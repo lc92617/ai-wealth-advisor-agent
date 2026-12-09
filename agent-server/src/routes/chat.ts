@@ -12,8 +12,10 @@ import {
   InvalidSessionIdError,
   SessionBusyError,
   SessionForbiddenError,
+  DatabaseUnavailableError,
   type PoolEntry,
 } from '../session-pool.js';
+import { isAbortRequested, CacheUnavailableError } from '../redis.js';
 import { PiEventConverter, encodeSse } from '../sse.js';
 
 /** 单条消息长度上限 */
@@ -64,6 +66,16 @@ export function createAgentRouter(pool: SessionPool): Router {
         res.status(400).json({ detail: err.message });
         return;
       }
+      if (err instanceof DatabaseUnavailableError) {
+        // 无状态架构强依赖会话持久化数据库
+        res.status(503).json({ detail: err.message });
+        return;
+      }
+      if (err instanceof CacheUnavailableError) {
+        // 无状态架构强依赖 Redis（热缓存与分布式锁）
+        res.status(503).json({ detail: err.message });
+        return;
+      }
       console.error('[chat] 会话获取失败:', err instanceof Error ? err.message : err);
       res.status(500).json({ detail: '会话创建失败，请检查 agent-server 配置' });
       return;
@@ -93,10 +105,22 @@ export function createAgentRouter(pool: SessionPool): Router {
       }
     });
 
-    // SSE 保活注释行（长工具调用期间防代理超时；前端按行解析时自动忽略）
+    // SSE 保活注释行（长工具调用期间防代理超时；前端按行解析时自动忽略）；
+    // 同时轮询跨节点中止标志（其他节点的 stop 请求置位后 15 秒内生效）
     const keepAlive = setInterval(() => {
       if (!res.writableEnded && !res.destroyed) {
         res.write(': keepalive\n\n');
+      }
+      if (!finished) {
+        isAbortRequested(entry.sessionId)
+          .then((requested) => {
+            if (requested && !finished) {
+              entry.session.abort().catch(() => {});
+            }
+          })
+          .catch(() => {
+            // DB 异常时跳过本次轮询，保活不受影响
+          });
       }
     }, 15_000);
 
@@ -123,7 +147,7 @@ export function createAgentRouter(pool: SessionPool): Router {
         converter.markDoneSent();
         write(encodeSse({ event: 'done' }));
       }
-      pool.release(entry.sessionId);
+      pool.release(entry.sessionId).catch(() => {});
       console.log(
         `[chat] session=${entry.sessionId} 耗时=${Date.now() - startedAt}ms 第${entry.promptCount}轮`,
       );
