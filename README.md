@@ -376,7 +376,7 @@ print(result["final_response"])
 docker compose -f docker-compose.yml -f docker-compose.wealth-advisor.yml -f docker-compose.wealth-pilot.yml up -d --build
 ```
 
-工作台部署文件读取 `WEALTH_ADVISOR_PROXY_KEY`（至少 32 位可见 ASCII 字符）、`WEALTH_ADVISOR_ORIGIN`（例如 `https://lumina.example.com`）和可选的 `WEALTH_ADVISOR_ENV_FILE`（默认本目录的 `.env`）。业务数据库、Redis 和模型配置继续从应用的环境文件读取。Wealth Pilot 使用独立的 Gateway 代理密钥、数据库和租户配置。React Tab 的普通请求和 AI 流直达工作台 Gateway，统一发送 Lumina Bearer。若工作台先单独上线，可以省略 Wealth Pilot 部署文件。
+工作台部署文件读取 `WEALTH_ADVISOR_PROXY_KEY`（至少 32 位可见 ASCII 字符）、`WEALTH_ADVISOR_ORIGIN`（例如 `https://lumina.example.com`）和可选的 `WEALTH_ADVISOR_ENV_FILE`（默认本目录的 `.env`）。业务数据库、Redis 和模型配置继续从应用的环境文件读取。Wealth Pilot 使用独立的 Gateway 代理密钥、数据库和租户配置。Wealth Pilot 使用独立容器部署。工作台 Tab 通过 Lumina Gateway 换取同源 iframe 会话，随后加载原版 Jinja2 页面、静态资源和业务接口。若工作台先单独上线，可以省略 Wealth Pilot 部署文件。
 
 Lumina V62 迁移注册六项 Tab 权限，并保留 Wealth Pilot 原权限记录和角色关联。系统超级管理员自动获得新增六项权限。通过 Lumina 为角色勾选 `wealth:app:agent`、`wealth:app:fund-qa`、`wealth:app:wealth-kb`、`wealth:app:research`、`wealth:app:wealth-advisor`、`wealth:app:fear-greed` 与 `wealth:app:wealth-pilot` 中所需的权限。智能体集成配置、指数底稿上传及企微推送需要系统租户的 `SUPER_ADMIN` 角色及对应 Tab 权限。
 
