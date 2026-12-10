@@ -131,7 +131,7 @@ export default function ChatArea({ researchIndustry, researchHorizon, onIndustry
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' })
   }, [messages, isLoading, researchStages, typewriterText, typewriterActive])
 
-  const guide = SCENE_GUIDES[activeTab === 'wealth-pilot' ? 'fear-greed' : activeTab]
+  const guide = SCENE_GUIDES[activeTab === 'wealth-pilot' || activeTab === 'stock-analysis' ? 'fear-greed' : activeTab]
   const GuideIcon = guide.icon
   const industries = ['综合', '新能源', '人工智能', '消费', '医药', '半导体', '金融科技', '高端制造']
   const horizons = ['短期', '中期', '长期']

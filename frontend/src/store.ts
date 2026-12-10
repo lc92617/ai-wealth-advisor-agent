@@ -1,7 +1,7 @@
 import { create } from 'zustand'
 import type { ToastItem } from './components/Toast'
 
-export type TabType = 'fund-qa' | 'research' | 'wealth-advisor' | 'wealth-kb' | 'fear-greed' | 'agent' | 'wealth-pilot'
+export type TabType = 'fund-qa' | 'research' | 'wealth-advisor' | 'wealth-kb' | 'fear-greed' | 'agent' | 'wealth-pilot' | 'stock-analysis'
 export type ThemeType = 'light' | 'dark'
 
 /** 生成 UUID，兼容非安全上下文（HTTP）下 crypto.randomUUID 不可用的情况 */
@@ -110,8 +110,8 @@ export const useChatStore = create<ChatStore>((set, get) => {
     threadId: uuid(),
     theme: loadTheme(),
     toasts: [],
-    tabMessages: { 'fund-qa': [], research: [], 'wealth-advisor': [], 'wealth-kb': [], 'fear-greed': [], agent: [], 'wealth-pilot': [] },
-    tabThreadIds: { 'fund-qa': uuid(), research: uuid(), 'wealth-advisor': uuid(), 'wealth-kb': uuid(), 'fear-greed': uuid(), agent: uuid(), 'wealth-pilot': uuid() },
+    tabMessages: { 'fund-qa': [], research: [], 'wealth-advisor': [], 'wealth-kb': [], 'fear-greed': [], agent: [], 'wealth-pilot': [], 'stock-analysis': [] },
+    tabThreadIds: { 'fund-qa': uuid(), research: uuid(), 'wealth-advisor': uuid(), 'wealth-kb': uuid(), 'fear-greed': uuid(), agent: uuid(), 'wealth-pilot': uuid(), 'stock-analysis': uuid() },
 
     addMessage: (message) =>
       set((state) => {

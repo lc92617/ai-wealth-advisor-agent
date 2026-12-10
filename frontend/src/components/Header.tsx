@@ -10,6 +10,7 @@ export const tabs: { key: TabType; label: string; icon: string }[] = [
   { key: 'wealth-advisor', label: '财富顾问', icon: '💎' },
   { key: 'fear-greed', label: '恐贪指数', icon: '📈' },
   { key: 'wealth-pilot', label: 'Wealth Pilot', icon: '📊' },
+  { key: 'stock-analysis', label: '个股AI分析', icon: '🔎' },
 ]
 
 interface Props {

@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { authorizedFetch } from '../api'
 
+export const PILOT_SYMBOL = /^[A-Z0-9]{1,10}\.(?:SH|SZ|SS|BJ|HK)$/
 const ROOT = `${import.meta.env.BASE_URL}api/wealth-pilot`
 
 async function failure(response: Response) {
@@ -14,7 +15,7 @@ export async function pilotRequest<T = unknown>(path: string, options?: RequestI
   if (!response.ok) throw await failure(response)
   if (response.status === 204) return undefined as T
   const result = await response.json()
-  if (result.ok === false) throw new Error(result.error || result.message || '操作失败')
+  if (result.ok === false || result.success === false) throw new Error(result.error || result.message || '操作失败')
   return (result.data ?? result) as T
 }
 

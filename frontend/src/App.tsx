@@ -6,6 +6,7 @@ import FearGreedPage from './components/FearGreedPage'
 import ToastContainer from './components/Toast'
 import SettingsPanel from './components/SettingsPanel'
 import WealthPilotTab from './components/WealthPilotTab'
+import StockAnalysisTab from './components/StockAnalysisTab'
 import ConversationHistory from './components/ConversationHistory'
 import { useChatStore, type ResearchStage, type TabType } from './store'
 import { fundQAStream, researchStream, wealthAdvisorStream, wealthKBStream, agentChatStream, getWorkspaceAccess, loadThreadMessages, ACCESS_CHANGED, type ChatStreamHandlers, type WorkspaceAccess } from './api'
@@ -19,6 +20,12 @@ const ALL_STAGES: ResearchStage[] = [
   { key: 'decision', name: '决策阶段', status: 'pending', message: '等待开始' },
   { key: 'report', name: '报告阶段', status: 'pending', message: '等待开始' },
 ]
+
+function getAllowedTabs(access: WorkspaceAccess | null | undefined) {
+  return tabs.map(({ key }) => key).filter((key) =>
+    access?.tabs.includes(key === 'stock-analysis' ? 'wealth-pilot' : key),
+  )
+}
 
 export default function App() {
   const {
@@ -35,7 +42,7 @@ export default function App() {
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [access, setAccess] = useState<WorkspaceAccess | null>()
   const [accessError, setAccessError] = useState(false)
-  const allowedTabs = tabs.map(({ key }) => key).filter((key) => access?.tabs.includes(key))
+  const allowedTabs = getAllowedTabs(access)
   const [historyOpen, setHistoryOpen] = useState(false)
 
   // 打字机播放：SSE 流式回答逐字展示，播放完成后提交完整消息
@@ -305,7 +312,7 @@ export default function App() {
       try {
         const result = await getWorkspaceAccess(controller.signal)
         if (controller.signal.aborted) return
-        const authorized = tabs.map(({ key }) => key).filter((key) => result?.tabs.includes(key))
+        const authorized = getAllowedTabs(result)
         const target = new URLSearchParams(window.location.search).get('tab')
         const next = authorized.find((tab) => tab === target) ?? authorized[0]
         if (next) selectTab(next)
@@ -415,6 +422,8 @@ export default function App() {
       />
       {activeTab === 'wealth-pilot' ? (
         <WealthPilotTab />
+      ) : activeTab === 'stock-analysis' && allowedTabs.includes('stock-analysis') ? (
+        <StockAnalysisTab />
       ) : activeTab === 'fear-greed' ? (
         <FearGreedPage administrator={access.administrator} />
       ) : (
