@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react'
-import { ArrowLeft, Search } from 'lucide-react'
+import { Search } from 'lucide-react'
 import WealthPilotTab from './WealthPilotTab'
 import { PILOT_SYMBOL, pilotRequest } from './wealth-pilot-api'
 
@@ -25,8 +25,7 @@ export default function StockAnalysisTab() {
 
   function showReport(code: string) {
     const url = new URL(window.location.href)
-    if (code) url.searchParams.set('analysisSymbol', code)
-    else url.searchParams.delete('analysisSymbol')
+    url.searchParams.set('analysisSymbol', code)
     window.history.replaceState(null, '', url)
     setSymbol(code)
   }
@@ -74,21 +73,7 @@ export default function StockAnalysisTab() {
   }
 
   if (symbol) {
-    return (
-      <>
-        <div className="shrink-0 border-b border-border px-5 py-2">
-          <button
-            type="button"
-            className="inline-flex items-center gap-2 rounded-md px-2 py-1 text-sm text-text-secondary hover:text-accent focus-visible:outline-2 focus-visible:outline-accent"
-            onClick={() => showReport('')}
-          >
-            <ArrowLeft className="h-4 w-4" aria-hidden="true" />
-            返回选股
-          </button>
-        </div>
-        <WealthPilotTab reportSymbol={symbol} />
-      </>
-    )
+    return <WealthPilotTab reportSymbol={symbol} />
   }
 
   return (
