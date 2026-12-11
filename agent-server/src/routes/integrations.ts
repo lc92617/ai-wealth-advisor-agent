@@ -16,6 +16,8 @@ import {
   type IntegrationConfig,
 } from '../integrations.js';
 import { callBackend } from '../tools/index.js';
+import { config } from '../config.js';
+import { requireAgentAccess } from '../gateway-access.js';
 
 /** 从请求提取认证头（透传给后端回写测试结果） */
 function extractAuthHeader(req: Request): string | undefined {
@@ -27,11 +29,11 @@ function extractAuthHeader(req: Request): string | undefined {
 }
 
 export function createIntegrationsRouter(): Router {
-  const router = Router();
+  const router = Router({ caseSensitive: !!config.proxyKey, strict: !!config.proxyKey });
 
   // ========== 测试连接 ==========
 
-  router.post('/test', async (req, res) => {
+  router.post('/test', requireAgentAccess(true), async (req, res) => {
     const body = (req.body ?? {}) as {
       name?: unknown;
       type?: unknown;
@@ -113,7 +115,7 @@ export function createIntegrationsRouter(): Router {
 
   // ========== 清空集成清单缓存 ==========
 
-  router.post('/cache/refresh', (_req, res) => {
+  router.post('/cache/refresh', requireAgentAccess(true), (_req, res) => {
     invalidateIntegrationsCache();
     res.json({ ok: true });
   });

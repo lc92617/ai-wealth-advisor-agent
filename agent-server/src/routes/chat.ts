@@ -16,6 +16,7 @@ import {
   type PoolEntry,
 } from '../session-pool.js';
 import { config } from '../config.js';
+import { requireAgentAccess, standaloneOnly } from '../gateway-access.js';
 import { isAbortRequested, CacheUnavailableError } from '../redis.js';
 import { PiEventConverter, encodeSse } from '../sse.js';
 
@@ -36,11 +37,11 @@ function managedIdentity(req: Request): string | undefined {
 }
 
 export function createAgentRouter(pool: SessionPool): Router {
-  const router = Router();
+  const router = Router({ caseSensitive: !!config.proxyKey, strict: !!config.proxyKey });
 
   // ========== SSE 流式对话 ==========
 
-  router.post('/chat', async (req, res) => {
+  router.post('/chat', requireAgentAccess(), async (req, res) => {
     const body = (req.body ?? {}) as { message?: unknown; session_id?: unknown };
     const message = typeof body.message === 'string' ? body.message.trim() : '';
     if (!message) {
@@ -162,7 +163,7 @@ export function createAgentRouter(pool: SessionPool): Router {
 
   // ========== 停止生成 ==========
 
-  router.post('/chat/stop', async (req, res) => {
+  router.post('/chat/stop', requireAgentAccess(), async (req, res) => {
     const body = (req.body ?? {}) as { session_id?: unknown };
     if (typeof body.session_id !== 'string' || !body.session_id.trim()) {
       res.status(400).json({ detail: 'session_id 不能为空' });
@@ -174,7 +175,7 @@ export function createAgentRouter(pool: SessionPool): Router {
 
   // ========== 会话统计 ==========
 
-  router.get('/sessions', (_req, res) => {
+  router.get('/sessions', standaloneOnly, (_req, res) => {
     res.json(pool.stats());
   });
 

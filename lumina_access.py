@@ -8,6 +8,9 @@ from dataclasses import dataclass
 from uuid import uuid4
 
 from fastapi import HTTPException
+from fastapi.routing import APIRoute
+from starlette.routing import BaseRoute, Match
+from starlette.types import Scope
 
 PROXY_KEY = os.getenv("WEALTH_ADVISOR_PROXY_KEY", "").strip()
 if PROXY_KEY and not re.fullmatch(r"[!-~]{32,}", PROXY_KEY):
@@ -47,6 +50,54 @@ def gateway_identity(headers) -> Identity | None:
     scope = hashlib.sha256(f"{tenant}:{user}".encode()).hexdigest()[:32]
     return Identity(scope, frozenset(headers.get("x-wealth-advisor-tabs", "").split(",")),
                     headers.get("x-wealth-advisor-admin") == "true")
+
+
+@dataclass(frozen=True)
+class GatewayAccess:
+    tabs: frozenset[str]
+    administrator: bool
+
+
+def gateway_access(*tabs: str, administrator: bool = False):
+    """Mark a business endpoint as available through Lumina."""
+    access = GatewayAccess(frozenset(tabs), administrator)
+
+    def mark(endpoint):
+        endpoint.gateway_access = access
+        return endpoint
+
+    return mark
+
+
+_GATEWAY_PATH_PARAMETERS = {
+    "name": RESOURCE_ID,
+    "thread_id": RESOURCE_ID,
+    "customer_id": RESOURCE_ID,
+    "report_id": re.compile(r"[0-9]+"),
+    "trade_date": re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}"),
+}
+
+
+def gateway_route_status(routes: list[BaseRoute], scope: Scope, identity: Identity) -> int | None:
+    """Return the denial status, or None when the declared endpoint permits access."""
+    raw_path = scope.get("raw_path")
+    if raw_path is not None and raw_path != scope["path"].encode():
+        return 404
+    for route in routes:
+        match, parameters = route.matches(scope)
+        if match is not Match.FULL:
+            continue
+        access = getattr(route.endpoint, "gateway_access", None) if isinstance(route, APIRoute) else None
+        if access is None:
+            return 404
+        for name, value in parameters.get("path_params", {}).items():
+            pattern = _GATEWAY_PATH_PARAMETERS.get(name)
+            if pattern is not None and not pattern.fullmatch(value):
+                return 404
+        if access.tabs.isdisjoint(identity.tabs) or (access.administrator and not identity.administrator):
+            return 403
+        return None
+    return 404
 
 
 def conversation_id(tab: str, value: str | None) -> str:

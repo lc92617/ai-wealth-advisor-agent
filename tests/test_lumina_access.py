@@ -83,3 +83,53 @@ def test_managed_sse_uses_the_gateway_identity(monkeypatch, tmp_path):
     assert "authorized answer" in response.text
     assert len(saved) == 2
     assert saved[0]["thread_id"].startswith(identity("5", "8", "wealth-kb").prefix + "wealth-kb.")
+
+    assert client.get("/api/v1/health/detailed", headers=headers).status_code == 404
+    assert client.get("/internal/agent-integrations", headers=headers).status_code == 404
+    assert client.get("/api/v1/integrations", headers=headers).status_code == 403
+    agent_headers = {**headers, "X-Wealth-Advisor-Tabs": "agent"}
+    assert client.get("/api/v1/integrations", headers=agent_headers).status_code == 403
+
+    monkeypatch.setattr(web_api.db, "list_integrations", lambda **_: [])
+    assert client.get("/api/v1/integrations", headers={
+        **agent_headers, "X-Wealth-Advisor-Admin": "true",
+    }).json() == []
+    assert client.get("/internal/agent-integrations", headers={"X-Wealth-Advisor-Proxy-Key": "secret"}).json() == []
+
+
+
+def test_gateway_route_permissions_default_to_closed():
+    from fastapi import FastAPI
+
+    app = FastAPI()
+
+    @app.get("/api/v1/reports/{report_id}")
+    @access.gateway_access("research")
+    def report(report_id: int):
+        pass
+
+    @app.post("/api/v1/integrations/{name}/test-result")
+    @access.gateway_access("agent", administrator=True)
+    def integration(name: str):
+        pass
+
+    @app.get("/api/v1/health/detailed")
+    def health():
+        pass
+
+    def status(method, path, tabs, administrator=False, raw_path=None):
+        scope = {"type": "http", "method": method, "path": path,
+                 "raw_path": raw_path if raw_path is not None else path.encode()}
+        identity = access.Identity("scope", frozenset(tabs), administrator)
+        return access.gateway_route_status(app.routes, scope, identity)
+
+    assert status("GET", "/api/v1/reports/42", ["research"]) is None
+    assert status("GET", "/api/v1/reports/42", ["agent"]) == 403
+    assert status("POST", "/api/v1/reports/42", ["research"]) == 404
+    assert status("GET", "/api/v1/reports/invalid", ["research"]) == 404
+    assert status("GET", "/api/v1/reports/42", ["research"], raw_path=b"/api/v1/reports/%34%32") == 404
+    test_result = "/api/v1/integrations/tool_1/test-result"
+    assert status("POST", test_result, ["agent"]) == 403
+    assert status("POST", test_result, ["agent"], administrator=True) is None
+    assert status("POST", test_result, ["research"], administrator=True) == 403
+    assert status("GET", "/api/v1/health/detailed", ["agent"], administrator=True) == 404

@@ -11,7 +11,7 @@
  */
 
 import express from 'express';
-import { timingSafeEqual } from 'node:crypto';
+import { internalHealthOnly, verifyGatewayIdentity } from './gateway-access.js';
 import { config } from './config.js';
 import { getModelRuntime, resolveModel } from './pi-session.js';
 import { SessionPool } from './session-pool.js';
@@ -22,20 +22,7 @@ import { checkDbConnection, closePool, ensureTables } from './db.js';
 import { checkRedisConnection, closeRedis } from './redis.js';
 
 const app = express();
-app.use((req, res, next) => {
-  if (!config.proxyKey || (req.method === 'GET' && req.path === '/api/agent/health')) {
-    next();
-    return;
-  }
-  const expected = Buffer.from(config.proxyKey);
-  const supplied = Buffer.from(req.get('X-Wealth-Advisor-Proxy-Key') ?? '');
-  if (expected.length !== supplied.length || !timingSafeEqual(expected, supplied)
-      || !/^\d+$/.test(req.get('X-Tenant-Id') ?? '') || !/^[1-9]\d*$/.test(req.get('X-User-Id') ?? '')) {
-    res.sendStatus(403);
-    return;
-  }
-  next();
-});
+app.use(verifyGatewayIdentity);
 app.use(express.json({ limit: '1mb' }));
 
 // CORS（与 Python 后端 CORS_ORIGINS 逻辑一致）
@@ -48,7 +35,7 @@ app.use((req, res, next) => {
     res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-API-Key');
   }
   if (req.method === 'OPTIONS') {
-    res.sendStatus(204);
+    res.sendStatus(config.proxyKey ? 404 : 204);
     return;
   }
   next();
@@ -68,7 +55,7 @@ interface HealthStatus {
   timestamp: string;
 }
 
-app.get('/api/agent/health', async (_req, res) => {
+app.get('/api/agent/health', internalHealthOnly, async (_req, res) => {
   const status: HealthStatus = {
     status: 'error',
     service: 'agent-server',

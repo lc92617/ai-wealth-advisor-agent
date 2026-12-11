@@ -46,7 +46,10 @@ sys.path.insert(0, os.path.join(BASE_DIR, "04-财富知识库（知识库）"))
 
 # 导入共享数据库模块（替换原有JSON DataStore）
 import db
-from lumina_access import PROXY_KEY, conversation_id, current_identity, gateway_identity, is_gateway
+from lumina_access import (
+    CHAT_TABS, PROXY_KEY, conversation_id, current_identity, gateway_access,
+    gateway_identity, gateway_route_status, is_gateway,
+)
 
 # 顶部导入各助手模块（注意：import 仅加载模块代码，不完成任何初始化——
 # 所有助手均为懒加载，由下方 lifespan 启动钩子在服务启动时统一预热）
@@ -598,6 +601,7 @@ async def health_check():
 
 
 @app.post("/api/v1/fund-qa", response_model=FundQAResponse, tags=["投顾助手"])
+@gateway_access("fund-qa")
 async def fund_qa(request: FundQARequest, api_key: str = Depends(verify_api_key)):
     """
     投顾助手接口
@@ -671,6 +675,7 @@ async def fund_qa(request: FundQARequest, api_key: str = Depends(verify_api_key)
 
 
 @app.post("/api/v1/research", response_model=ResearchResponse, tags=["投研分析"])
+@gateway_access("research")
 async def research(request: ResearchRequest, api_key: str = Depends(verify_api_key)):
     """
     智能投研分析接口
@@ -752,6 +757,7 @@ async def research(request: ResearchRequest, api_key: str = Depends(verify_api_k
 
 
 @app.post("/api/v1/wealth-advisor", response_model=WealthAdvisorResponse, tags=["财富顾问"])
+@gateway_access("wealth-advisor")
 async def wealth_advisor(request: WealthAdvisorRequest, api_key: str = Depends(verify_api_key)):
     """
     混合式财富顾问接口
@@ -797,6 +803,7 @@ async def wealth_advisor(request: WealthAdvisorRequest, api_key: str = Depends(v
 
 
 @app.post("/api/v1/wealth-kb", response_model=WealthKBResponse, tags=["财富知识库问答"])
+@gateway_access("wealth-kb")
 async def wealth_kb(request: WealthKBRequest, api_key: str = Depends(verify_api_key)):
     """
     财富知识库问答接口
@@ -865,6 +872,7 @@ class FinanceDataResponse(BaseModel):
 
 
 @app.post("/api/v1/finance-data", response_model=FinanceDataResponse, tags=["金融数据"])
+@gateway_access("agent")
 async def finance_data(request: FinanceDataRequest, api_key: str = Depends(verify_api_key)):
     """
     金融数据聚合查询接口（通用Agent 的 finance_data 工具后端）
@@ -896,6 +904,7 @@ async def finance_data(request: FinanceDataRequest, api_key: str = Depends(verif
 
 
 @app.get("/api/v1/wealth-kb/stream", tags=["财富知识库问答（流式）"])
+@gateway_access("wealth-kb")
 async def wealth_kb_stream(
     query: str,
     thread_id: Optional[str] = None,
@@ -1041,6 +1050,7 @@ def list_internal_agent_integrations(request: Request):
 
 
 @app.get("/api/v1/integrations", tags=["智能体集成"])
+@gateway_access("agent", administrator=True)
 async def list_agent_integrations(
     enabled_only: bool = False, api_key: str = Depends(verify_api_key)
 ):
@@ -1049,6 +1059,7 @@ async def list_agent_integrations(
 
 
 @app.post("/api/v1/integrations", tags=["智能体集成"])
+@gateway_access("agent", administrator=True)
 async def create_agent_integration(
     item: IntegrationUpsert, api_key: str = Depends(verify_api_key)
 ):
@@ -1062,6 +1073,7 @@ async def create_agent_integration(
 
 
 @app.put("/api/v1/integrations/{name}", tags=["智能体集成"])
+@gateway_access("agent", administrator=True)
 async def update_agent_integration(
     name: str, item: IntegrationUpsert, api_key: str = Depends(verify_api_key)
 ):
@@ -1080,6 +1092,7 @@ async def update_agent_integration(
 
 
 @app.patch("/api/v1/integrations/{name}/enabled", tags=["智能体集成"])
+@gateway_access("agent", administrator=True)
 async def toggle_agent_integration(
     name: str, enabled: bool, api_key: str = Depends(verify_api_key)
 ):
@@ -1090,6 +1103,7 @@ async def toggle_agent_integration(
 
 
 @app.delete("/api/v1/integrations/{name}", tags=["智能体集成"])
+@gateway_access("agent", administrator=True)
 async def delete_agent_integration(name: str, api_key: str = Depends(verify_api_key)):
     """删除集成"""
     if not db.delete_integration(name):
@@ -1099,6 +1113,7 @@ async def delete_agent_integration(name: str, api_key: str = Depends(verify_api_
 
 
 @app.post("/api/v1/integrations/{name}/test-result", tags=["智能体集成"])
+@gateway_access("agent", administrator=True)
 async def report_integration_test_result(
     name: str, result: IntegrationTestResultRequest, api_key: str = Depends(verify_api_key)
 ):
@@ -1111,6 +1126,7 @@ async def report_integration_test_result(
 
 
 @app.post("/api/v1/integrations/import", tags=["智能体集成"])
+@gateway_access("agent", administrator=True)
 async def import_agent_integrations(
     request: IntegrationImportRequest, api_key: str = Depends(verify_api_key)
 ):
@@ -1157,6 +1173,7 @@ async def import_agent_integrations(
 
 
 @app.get("/api/v1/integrations/export", tags=["智能体集成"])
+@gateway_access("agent", administrator=True)
 async def export_agent_integrations(api_key: str = Depends(verify_api_key)):
     """导出 MCP 集成为标准 mcpServers 格式（可直接粘贴到 Claude Desktop / Cursor 等工具）"""
     mcp_servers: Dict[str, dict] = {}
@@ -1173,12 +1190,14 @@ async def export_agent_integrations(api_key: str = Depends(verify_api_key)):
 # ========== 客户管理 & 对话管理端点 ==========
 
 @app.get("/api/v1/customers", tags=["客户管理"])
+@gateway_access("wealth-advisor")
 async def list_customers(api_key: str = Depends(verify_api_key)):
     """获取所有客户画像列表"""
     return db.get_all_profiles()
 
 
 @app.get("/api/v1/customers/{customer_id}", tags=["客户管理"])
+@gateway_access("wealth-advisor")
 async def get_customer(customer_id: str, api_key: str = Depends(verify_api_key)):
     """获取指定客户画像"""
     profile = db.get_profile(customer_id)
@@ -1188,6 +1207,7 @@ async def get_customer(customer_id: str, api_key: str = Depends(verify_api_key))
 
 
 @app.post("/api/v1/customers", tags=["客户管理"])
+@gateway_access("wealth-advisor")
 async def create_customer(profile: CustomerProfileCreate, api_key: str = Depends(verify_api_key)):
     """创建客户画像"""
     existing = db.get_profile(profile.customer_id)
@@ -1199,6 +1219,7 @@ async def create_customer(profile: CustomerProfileCreate, api_key: str = Depends
 
 
 @app.put("/api/v1/customers/{customer_id}", tags=["客户管理"])
+@gateway_access("wealth-advisor")
 async def update_customer(customer_id: str, profile: CustomerProfileCreate, api_key: str = Depends(verify_api_key)):
     """更新客户画像"""
     existing = db.get_profile(customer_id)
@@ -1210,6 +1231,7 @@ async def update_customer(customer_id: str, profile: CustomerProfileCreate, api_
 
 
 @app.delete("/api/v1/customers/{customer_id}", tags=["客户管理"])
+@gateway_access("wealth-advisor")
 async def delete_customer(customer_id: str, api_key: str = Depends(verify_api_key)):
     """删除客户画像"""
     if not db.delete_profile(customer_id):
@@ -1219,6 +1241,7 @@ async def delete_customer(customer_id: str, api_key: str = Depends(verify_api_ke
 
 
 @app.get("/api/v1/conversations/{thread_id}", tags=["对话管理"])
+@gateway_access(*CHAT_TABS)
 async def get_conversation(thread_id: str, api_key: str = Depends(verify_api_key)):
     """获取对话历史"""
     history = db.get_conversation_history(thread_id)
@@ -1228,12 +1251,14 @@ async def get_conversation(thread_id: str, api_key: str = Depends(verify_api_key
 
 
 @app.get("/api/v1/conversations", tags=["对话管理"])
+@gateway_access(*CHAT_TABS)
 async def list_conversation_threads(api_key: str = Depends(verify_api_key)):
     """获取所有对话线程列表"""
     return db.get_all_threads()
 
 
 @app.delete("/api/v1/conversations/{thread_id}", tags=["对话管理"])
+@gateway_access(*CHAT_TABS)
 async def delete_conversation_thread(thread_id: str, api_key: str = Depends(verify_api_key)):
     """删除指定对话线程及其所有消息"""
     success = db.delete_thread(thread_id)
@@ -1243,12 +1268,14 @@ async def delete_conversation_thread(thread_id: str, api_key: str = Depends(veri
 
 
 @app.get("/api/v1/reports", tags=["投研报告"])
+@gateway_access("research")
 async def list_reports(api_key: str = Depends(verify_api_key)):
     """获取投研报告列表"""
     return db.get_reports()
 
 
 @app.get("/api/v1/reports/{report_id}", tags=["投研报告"])
+@gateway_access("research")
 async def get_report_detail(report_id: int, api_key: str = Depends(verify_api_key)):
     """获取投研报告详情"""
     report = db.get_report(report_id)
@@ -1360,6 +1387,7 @@ async def _generate_and_save_fear_greed(data_xlsx: str) -> dict:
     }
 
 @app.post("/api/v1/fear-greed/upload-generate", tags=["恐惧贪婪指数"])
+@gateway_access("fear-greed", administrator=True)
 async def upload_generate_fear_greed(
     file: UploadFile = File(...), api_key: str = Depends(verify_api_key)
 ):
@@ -1399,12 +1427,14 @@ async def upload_generate_fear_greed(
 
 
 @app.get("/api/v1/fear-greed/list", tags=["恐惧贪婪指数"])
+@gateway_access("fear-greed")
 async def list_fear_greed(limit: int = 60, api_key: str = Depends(verify_api_key)):
     """获取恐惧贪婪指数历史记录列表（按交易日倒序，不含 HTML/CSV 大字段）"""
     return db.list_fear_greed_daily(limit=limit)
 
 
 @app.get("/api/v1/fear-greed/latest", tags=["恐惧贪婪指数"])
+@gateway_access("fear-greed")
 async def latest_fear_greed(api_key: str = Depends(verify_api_key)):
     """获取最新交易日的恐惧贪婪指数结果（不含 HTML/CSV 大字段）"""
     record = db.get_latest_fear_greed_daily(include_content=False)
@@ -1424,6 +1454,7 @@ def _normalize_trade_date(trade_date: str) -> str:
 
 
 @app.get("/api/v1/fear-greed/{trade_date}", tags=["恐惧贪婪指数"])
+@gateway_access("fear-greed")
 async def get_fear_greed(
     trade_date: str,
     include_content: bool = False,
@@ -1445,6 +1476,7 @@ async def get_fear_greed(
 
 
 @app.get("/api/v1/fear-greed/{trade_date}/html", tags=["恐惧贪婪指数"])
+@gateway_access("fear-greed")
 async def get_fear_greed_html(trade_date: str, api_key: str = Depends(verify_api_key)):
     """获取指定交易日的恐惧贪婪指数 HTML 报告"""
     record = db.get_fear_greed_daily(trade_date, include_content=True)
@@ -1454,6 +1486,7 @@ async def get_fear_greed_html(trade_date: str, api_key: str = Depends(verify_api
 
 
 @app.get("/api/v1/fear-greed/{trade_date}/csv", tags=["恐惧贪婪指数"])
+@gateway_access("fear-greed")
 async def get_fear_greed_csv(trade_date: str, api_key: str = Depends(verify_api_key)):
     """下载指定交易日的恐惧贪婪指数 CSV（UTF-8 BOM，便于 Excel 打开）"""
     record = db.get_fear_greed_daily(trade_date, include_content=True)
@@ -1838,6 +1871,7 @@ class FearGreedPushWeworkRequest(BaseModel):
 
 
 @app.post("/api/v1/fear-greed/push-wework", tags=["恐慌指数发送企微"])
+@gateway_access("fear-greed", administrator=True)
 async def push_fear_greed_to_wework(
     request: FearGreedPushWeworkRequest,
     api_key: str = Depends(verify_api_key),
@@ -1993,6 +2027,7 @@ async def wealth_kb_legacy(request: WealthKBRequest, api_key: str = Depends(veri
 # ========== SSE流式输出端点 ==========
 
 @app.get("/api/v1/fund-qa/stream", tags=["私募基金问答（流式）"])
+@gateway_access("fund-qa")
 async def fund_qa_stream(
     query: str,
     thread_id: Optional[str] = None,
@@ -2058,6 +2093,7 @@ async def fund_qa_stream(
 
 
 @app.get("/api/v1/wealth-advisor/stream", tags=["财富顾问（流式）"])
+@gateway_access("wealth-advisor")
 async def wealth_advisor_stream(
     query: str,
     customer_id: str = "customer1",
@@ -2118,6 +2154,7 @@ async def wealth_advisor_stream(
 
 
 @app.get("/api/v1/research/stream", tags=["投研分析（流式）"])
+@gateway_access("research")
 async def research_stream(
     topic: str,
     industry: str = "综合",
@@ -2350,17 +2387,19 @@ async def enhanced_request_middleware(request: Request, call_next):
 
 @app.middleware("http")
 async def bind_lumina_identity(request: Request, call_next):
-    if not PROXY_KEY or request.url.path in {"/", "/internal/agent-integrations"}:
+    if not PROXY_KEY:
+        return await call_next(request)
+    if request.url.path in {"/", "/internal/agent-integrations"} and "x-user-id" not in request.headers:
         return await call_next(request)
     from fastapi.responses import JSONResponse
 
     identity = gateway_identity(request.headers)
     if identity is None:
         return JSONResponse({"detail": "请通过 Lumina Gateway 访问"}, status_code=403)
-    # These handlers belong to the standalone deployment.
-    path = request.url.path
-    if not path.startswith("/api/v1/") or path.startswith(("/api/v1/auth/", "/api/v1/track/")):
-        return JSONResponse({"detail": "接口未开放"}, status_code=404)
+    denied = gateway_route_status(app.routes, request.scope, identity)
+    if denied is not None:
+        detail = "接口未开放" if denied == 404 else "无权访问此接口"
+        return JSONResponse({"detail": detail}, status_code=denied)
     token = current_identity.set(identity)
     try:
         return await call_next(request)
