@@ -8,7 +8,7 @@
  * agent-server 仅负责需要 MCP SDK 能力的操作（连接测试）与缓存管理。
  */
 
-import { Router, type Request } from 'express';
+import { Router } from 'express';
 import {
   testMcpConnection,
   invalidateIntegrationsCache,
@@ -16,20 +16,10 @@ import {
   type IntegrationConfig,
 } from '../integrations.js';
 import { callBackend } from '../tools/index.js';
-import { config } from '../config.js';
 import { requireAgentAccess } from '../gateway-access.js';
 
-/** 从请求提取认证头（透传给后端回写测试结果） */
-function extractAuthHeader(req: Request): string | undefined {
-  const auth = req.headers.authorization;
-  if (typeof auth === 'string' && auth) return auth;
-  const key = req.headers['x-api-key'];
-  if (typeof key === 'string' && key) return `X-API-Key: ${key}`;
-  return undefined;
-}
-
 export function createIntegrationsRouter(): Router {
-  const router = Router({ caseSensitive: !!config.proxyKey, strict: !!config.proxyKey });
+  const router = Router({ caseSensitive: true, strict: true });
 
   // ========== 测试连接 ==========
 
@@ -54,7 +44,7 @@ export function createIntegrationsRouter(): Router {
       // 回写测试结果到后端注册中心（name 存在时）
       if (name) {
         try {
-          await callBackend(`/api/v1/integrations/${encodeURIComponent(name)}/test-result`, extractAuthHeader(req), {
+          await callBackend(`/api/v1/integrations/${encodeURIComponent(name)}/test-result`, req.get('Authorization'), {
             body: {
               status: result.ok ? 'ok' : 'error',
               message: result.ok
@@ -84,11 +74,11 @@ export function createIntegrationsRouter(): Router {
       return;
     }
     try {
-      await callBackend(endpoint, extractAuthHeader(req), { method: 'GET', timeoutMs: 10_000 });
+      await callBackend(endpoint, req.get('Authorization'), { method: 'GET', timeoutMs: 10_000 });
       const result = { ok: true, toolCount: 1, tools: [], error: undefined as string | undefined };
       if (name) {
         try {
-          await callBackend(`/api/v1/integrations/${encodeURIComponent(name)}/test-result`, extractAuthHeader(req), {
+          await callBackend(`/api/v1/integrations/${encodeURIComponent(name)}/test-result`, req.get('Authorization'), {
             body: { status: 'ok', message: '后端端点可达', tool_count: 1 },
             timeoutMs: 10_000,
           });
@@ -101,7 +91,7 @@ export function createIntegrationsRouter(): Router {
       const message = err instanceof Error ? err.message : String(err);
       if (name) {
         try {
-          await callBackend(`/api/v1/integrations/${encodeURIComponent(name)}/test-result`, extractAuthHeader(req), {
+          await callBackend(`/api/v1/integrations/${encodeURIComponent(name)}/test-result`, req.get('Authorization'), {
             body: { status: 'error', message: message.slice(0, 500), tool_count: 0 },
             timeoutMs: 10_000,
           });

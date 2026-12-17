@@ -121,12 +121,12 @@
 ### 架构
 
 ```
-浏览器（React 智能体Tab）
-   │  POST /api/agent/chat（SSE）
+浏览器（财富工作台智能体 Tab）
+   │  Lumina Gateway 校验用户权限，转发 SSE
    ▼
-agent-server（Node.js :8003，Express + pi SDK）
-   │  会话管理（LRU + 空闲回收）· JWT 转发校验 · SSE 事件转发
-   │  工具调用（HTTP + 认证透传）
+agent-server（Node.js :8003，Express + Pi SDK）
+   │  直读 Lumina 数据库配置和记忆，写入会话与用量
+   │  调用模型供应商和获授权的工具
    ▼
 FastAPI 后端（:8002）
    ├── /api/v1/fund-qa          私募基金问答
@@ -146,49 +146,21 @@ FastAPI 后端（:8002）
 | `wealth_kb` | 金融概念/产品知识检索 | `POST /api/v1/wealth-kb` |
 | `finance_data` | 实时行情/财务/宏观数据（MCP 聚合路由） | `POST /api/v1/finance-data` |
 
-安全说明：Web 场景下 pi 内置编码工具（bash/edit/write 等）全部禁用，仅启用上述自定义工具白名单。
+安全说明：Web 场景下 pi 内置编码工具（bash/edit/write 等）全部禁用，按 Lumina Agent 授权启用上述工具和已配置的只读 MCP 工具。
 
 ### SSE 事件契约
 
 `POST /api/agent/chat`（body: `{message, session_id?}`）返回 SSE 流，事件类型：
 `session`（会话确认）→ `content_delta`（文本增量）→ `tool_use` / `tool_result`（工具卡片）→ `done`；出错时发送 `error` 事件。用户断开连接即自动中止生成，也可 `POST /api/agent/chat/stop` 显式停止。
 
-### 本地启动
+### 启动和部署
 
-```bash
-# 1. 后端（:8002）
-pip install -r requirements.txt
-python web_api.py
+完整的投顾聊天通过 Lumina Gateway 启动。使用 Lumina 根目录的
+`docker-compose.yml` 和 `docker-compose.wealth-advisor.yml`，配置
+`LUMINA_PI_RUNTIME_AGENT_ID`、Lumina 数据库连接和按供应商 ID 设置的模型密钥。
+数据库权限、变量和迁移步骤见 [投顾共享运行时部署说明](../docs/zh/deployment/投顾共享运行时.md)。
 
-# 2. agent-server（:8003，Node >= 22）
-cd agent-server
-npm install
-npm run dev          # 开发模式（tsx watch）
-# 或 npm run build && npm start
-
-# 3. 前端（:5173，vite 已配置 /api/agent 代理）
-cd frontend && npm install && npm run dev
-```
-
-### 环境变量
-
-| 变量 | 默认值 | 说明 |
-|---|---|---|
-| `PORT` | `8003` | agent-server 监听端口 |
-| `BACKEND_URL` | `http://localhost:8002` | FastAPI 后端地址（容器内为 `http://backend:8002`） |
-| `LLM_API_KEY` | - | OpenAI 兼容 API Key（回退读取 `DASHSCOPE_API_KEY`） |
-| `LLM_BASE_URL` | dashscope compatible-mode | OpenAI 兼容端点 |
-| `LLM_MODEL_NAME` | `Qwen-Turbo-2025-04-28` | 模型名 |
-| `SESSION_MAX_COUNT` | `50` | 最大并发会话数（LRU 淘汰） |
-| `SESSION_IDLE_TIMEOUT_MS` | `1800000` | 会话空闲回收时间 |
-
-### Docker 部署
-
-```bash
-docker-compose up -d --build
-# 服务拓扑：backend(:8002) ← agent-server(:8003) ← frontend(:80, nginx 反代)
-# nginx 已配置 /wealth-advisor/api/agent/ → agent-server:8003（SSE 不缓冲）
-```
+本目录的 Compose 文件可用于构建 Python 后端和静态前端。
 
 ---
 
@@ -376,10 +348,10 @@ print(result["final_response"])
 docker compose -f docker-compose.yml -f docker-compose.wealth-advisor.yml -f docker-compose.wealth-pilot.yml up -d --build
 ```
 
-工作台部署文件读取 `WEALTH_ADVISOR_PROXY_KEY`（至少 32 位可见 ASCII 字符）、`WEALTH_ADVISOR_ORIGIN`（例如 `https://lumina.example.com`）和可选的 `WEALTH_ADVISOR_ENV_FILE`（默认本目录的 `.env`）。业务数据库、Redis 和模型配置继续从应用的环境文件读取。Wealth Pilot 使用独立的 Gateway 代理密钥、数据库和租户配置。Wealth Pilot 使用独立容器部署。工作台 Tab 通过 Lumina Gateway 换取同源 iframe 会话，随后加载原版 Jinja2 页面、静态资源和业务接口。若工作台先单独上线，可以省略 Wealth Pilot 部署文件。
+工作台部署文件读取 `WEALTH_ADVISOR_PROXY_KEY`（至少 32 位可见 ASCII 字符）、`WEALTH_ADVISOR_ORIGIN`（例如 `https://lumina.example.com`）和可选的 `WEALTH_ADVISOR_ENV_FILE`（默认本目录的 `.env`）。Python 业务数据库和模型从应用环境文件读取。Pi 使用 [Lumina 数据库配置](../docs/zh/deployment/投顾共享运行时.md)，其中 Agent ID 为必填项。Wealth Pilot 使用独立的 Gateway 代理密钥、数据库和租户配置。Wealth Pilot 使用独立容器部署。工作台 Tab 通过 Lumina Gateway 换取同源 iframe 会话，随后加载原版 Jinja2 页面、静态资源和业务接口。若工作台先单独上线，可以省略 Wealth Pilot 部署文件。
 
 Lumina V62 迁移注册六项 Tab 权限，并保留 Wealth Pilot 原权限记录和角色关联。系统超级管理员自动获得新增六项权限。通过 Lumina 为角色勾选 `wealth:app:agent`、`wealth:app:fund-qa`、`wealth:app:wealth-kb`、`wealth:app:research`、`wealth:app:wealth-advisor`、`wealth:app:fear-greed` 与 `wealth:app:wealth-pilot` 中所需的权限。智能体集成配置、指数底稿上传及企微推送需要系统租户的 `SUPER_ADMIN` 角色及对应 Tab 权限。
 
 在 Lumina 托管模式下，Python 接口通过 `@gateway_access(...)` 声明对外开放与权限要求，Node Agent 在业务路由上检查 Agent Tab 和管理员权限。升级时先部署这两个服务，再部署按路径前缀转发的 Gateway。
 
-工作台部署中的 Python 和 Node 容器只有内部网络入口，业务 API 通过 Lumina Gateway 转发。生产切换时使用同源入口，并替换旧的 Python、Node 和报告直连代理。已有会话、投研报告和客户画像需要明确归属后才能进入 Lumina 工作台的用户空间，旧数据会保留在原库。Python 后端初始化时给投研报告表补充归属列，应用数据库用户需能执行这项表结构变更。
+工作台部署中的 Python 和 Node 容器只有内部网络入口，业务 API 通过 Lumina Gateway 转发。生产切换时使用同源入口，并替换旧的 Python、Node 和报告直连代理。已有 Python 业务数据中的投研报告和客户画像需要明确归属后才能进入 Lumina 工作台的用户空间。Python 后端初始化时给投研报告表补充归属列，应用数据库用户需能执行这项表结构变更。

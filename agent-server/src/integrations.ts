@@ -2,7 +2,7 @@
  * 集成注册中心客户端
  *
  * 职责：
- * 1. 从 Python 后端拉取启用的集成清单（带 TTL 缓存；后端不可达时降级到内置默认工具集）
+ * 1. 从 FastAPI 后端获取已启用的 MCP 集成，并与 Lumina 的工具白名单匹配。
  * 2. MCP 连接管理器：进程级连接池（按集成名缓存，配置变更自动重建，Streamable HTTP → SSE 自动回退）
  * 3. 动态构建工具集：HTTP 工具（声明式配置）+ MCP 工具（tools/list 实时发现）
  * 4. 测试连接（配置界面"测试"按钮调用）
@@ -66,6 +66,7 @@ export interface McpToolInfo {
   title?: string;
   description?: string;
   inputSchema: Record<string, unknown>;
+  readOnly?: boolean;
 }
 
 /** 动态构建的工具集（会话创建时生成） */
@@ -78,13 +79,11 @@ export interface BuiltTools {
   toolLabels: Record<string, string>;
   /** 工具说明行（系统提示词"你的能力"部分，每工具一行） */
   toolDescriptions: string[];
-  /** 构建警告（MCP 连接失败等，不阻断会话创建） */
-  warnings: string[];
 }
 
-// ========== 内置默认集成（后端不可达时的降级配置，与后端种子数据一致） ==========
+// ========== 财富工作台 HTTP 工具目录 ==========
 
-const DEFAULT_INTEGRATIONS: IntegrationEntry[] = [
+const WEALTH_HTTP_TOOLS: IntegrationEntry[] = [
   {
     name: 'fund_qa',
     type: 'http',
@@ -190,11 +189,8 @@ const INTEGRATIONS_CACHE_TTL_MS = 30_000;
 let integrationsCache: { at: number; data: IntegrationEntry[] } | null = null;
 let integrationsInflight: Promise<IntegrationEntry[]> | null = null;
 
-/**
- * 拉取启用的集成清单（30s 缓存）。
- * 后端不可达/认证失败时降级返回内置默认工具集，保证 agent-server 独立可用。
- */
-export async function fetchIntegrations(authHeader?: string): Promise<IntegrationEntry[]> {
+/** 拉取已启用的 HTTP MCP 集成，连接异常时保留已配置的工作台 HTTP 工具。 */
+async function fetchMcpIntegrations(): Promise<IntegrationEntry[]> {
   if (integrationsCache && Date.now() - integrationsCache.at < INTEGRATIONS_CACHE_TTL_MS) {
     return integrationsCache.data;
   }
@@ -202,40 +198,25 @@ export async function fetchIntegrations(authHeader?: string): Promise<Integratio
 
   integrationsInflight = (async () => {
     try {
-      let parsed: IntegrationEntry[];
-      if (config.proxyKey) {
-        const response = await fetch(`${config.backendUrl}/internal/agent-integrations`, {
-          headers: { 'X-Wealth-Advisor-Proxy-Key': config.proxyKey },
-          signal: AbortSignal.timeout(10_000),
-          redirect: 'error',
-        });
-        if (!response.ok) throw new Error(`HTTP ${response.status}`);
-        parsed = await response.json() as IntegrationEntry[];
-      } else {
-        const text = await callBackend('/api/v1/integrations?enabled_only=true', authHeader, {
-          method: 'GET',
-          timeoutMs: 10_000,
-        });
-        parsed = JSON.parse(text) as IntegrationEntry[];
-      }
+      const response = await fetch(`${config.backendUrl}/internal/agent-integrations`, {
+        headers: { 'X-Wealth-Advisor-Proxy-Key': config.proxyKey },
+        signal: AbortSignal.timeout(10_000),
+        redirect: 'error',
+      });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const parsed = await response.json() as IntegrationEntry[];
       if (!Array.isArray(parsed)) throw new Error('响应不是数组');
-      const data = parsed.filter(
-        (it) => it && typeof it.name === 'string' && (it.type === 'http' || it.type === 'mcp'),
-      );
+      const data = parsed.filter(entry => entry && typeof entry.name === 'string'
+        && entry.type === 'mcp' && entry.config?.url);
       integrationsCache = { at: Date.now(), data };
       return data;
-    } catch (err) {
-      // 降级：使用内置默认集成（HTTP 工具仍指向后端，后端恢复后自然可用）
-      console.warn(
-        `[integrations] 拉取集成清单失败，降级使用内置默认工具集: ${err instanceof Error ? err.message : String(err)}`,
-      );
-      integrationsCache = { at: Date.now(), data: DEFAULT_INTEGRATIONS };
-      return DEFAULT_INTEGRATIONS;
+    } catch (error) {
+      console.warn('[integrations] 拉取 MCP 集成清单失败:', error instanceof Error ? error.message : error);
+      return [];
     } finally {
       integrationsInflight = null;
     }
   })();
-
   return integrationsInflight;
 }
 
@@ -315,6 +296,7 @@ class McpConnectionManager {
       title: t.title,
       description: t.description,
       inputSchema: (t.inputSchema ?? {}) as Record<string, unknown>,
+      readOnly: t.annotations?.readOnlyHint === true,
     }));
     conn.toolsAt = Date.now();
     return conn.tools;
@@ -460,12 +442,16 @@ function defineHttpTool(integration: IntegrationEntry, getAuthHeader: AuthHeader
 }
 
 /** MCP 工具定义集（tools/list 结果 → defineTool，工具名加 mcp__{server}__ 前缀防冲突） */
+function mcpToolName(integration: IntegrationEntry, name: string): string {
+  return `mcp__${sanitizeToolName(integration.name)}__${sanitizeToolName(name)}`;
+}
+
 function defineMcpTools(
   integration: IntegrationEntry,
   tools: McpToolInfo[],
 ): AnyTool[] {
   return tools.map((t) => {
-    const fullName = `mcp__${sanitizeToolName(integration.name)}__${sanitizeToolName(t.name)}`;
+    const fullName = mcpToolName(integration, t.name);
     return defineTool({
       name: fullName,
       label: t.title || t.name,
@@ -493,17 +479,22 @@ function defineMcpTools(
  * 构建会话工具集（每次会话创建时调用）
  *
  * - HTTP 集成：按配置声明式生成工具
- * - MCP 集成：连接 server → tools/list 实时发现 → 转换为工具（连接失败记入 warnings，不阻断）
+ * - MCP 集成：从已配置的服务器发现 Lumina 授权的只读工具。
  */
 export async function buildToolsFromIntegrations(
   getAuthHeader: AuthHeaderGetter,
+  allowedNames: ReadonlySet<string>,
 ): Promise<BuiltTools> {
-  const integrations = await fetchIntegrations(getAuthHeader());
+  const integrations = WEALTH_HTTP_TOOLS.filter(integration => allowedNames.has(sanitizeToolName(integration.name)));
+  if ([...allowedNames].some(name => name.startsWith('mcp__'))) {
+    const configured = await fetchMcpIntegrations();
+    integrations.push(...configured.filter(integration =>
+      [...allowedNames].some(name => name.startsWith(mcpToolName(integration, '')))));
+  }
 
   const tools: AnyTool[] = [];
   const toolLabels: Record<string, string> = {};
   const toolDescriptions: string[] = [];
-  const warnings: string[] = [];
 
   for (const integration of integrations) {
     if (integration.type === 'http') {
@@ -516,7 +507,8 @@ export async function buildToolsFromIntegrations(
     } else if (integration.type === 'mcp') {
       try {
         const mcpTools = await mcpManager.getTools(integration);
-        const defined = defineMcpTools(integration, mcpTools);
+        const permitted = mcpTools.filter(tool => tool.readOnly && allowedNames.has(mcpToolName(integration, tool.name)));
+        const defined = defineMcpTools(integration, permitted);
         tools.push(...defined);
         for (const tool of defined) {
           toolLabels[tool.name] = tool.label;
@@ -528,7 +520,6 @@ export async function buildToolsFromIntegrations(
         const msg = `MCP 集成 ${integration.name} 连接失败，已跳过: ${
           err instanceof Error ? err.message : String(err)
         }`;
-        warnings.push(msg);
         console.warn(`[integrations] ${msg}`);
       }
     }
@@ -539,7 +530,6 @@ export async function buildToolsFromIntegrations(
     toolNames: tools.map((t) => t.name),
     toolLabels,
     toolDescriptions,
-    warnings,
   };
 }
 

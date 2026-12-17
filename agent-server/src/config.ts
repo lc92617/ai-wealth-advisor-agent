@@ -1,13 +1,4 @@
-/**
- * agent-server 环境变量配置
- *
- * 与 Python 后端（settings.py）共享同一套环境变量约定：
- *   LLM_API_KEY / LLM_BASE_URL / LLM_MODEL_NAME / LLM_TEMPERATURE / LLM_TIMEOUT
- */
-
 import { existsSync, readFileSync } from 'node:fs';
-import { randomUUID } from 'node:crypto';
-import os from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseEnv } from 'node:util';
@@ -35,62 +26,15 @@ for (const envPath of envCandidates) {
 }
 
 export interface AgentServerConfig {
-  /** HTTP 监听端口 */
   port: number;
-  /** Python FastAPI 后端地址（容器内为 http://backend:8002） */
   backendUrl: string;
   gatewayUrl: string;
   proxyKey: string;
-  /** LLM API Key（OpenAI 兼容） */
-  llmApiKey: string;
-  /** LLM Base URL（OpenAI 兼容端点，如 dashscope compatible-mode） */
-  llmBaseUrl: string;
-  /** 模型名称 */
-  llmModelName: string;
-  /** 采样温度 */
-  llmTemperature: number;
-  /** 工具调用后端的 HTTP 超时（毫秒） */
+  luminaMemoryLimit: number;
+  luminaAgentId: string;
+  luminaDb: { host: string; port: number; user: string; password: string; database: string; tls: boolean };
   toolTimeoutMs: number;
-  /** MCP server 连接/握手超时（毫秒） */
   mcpConnectTimeoutMs: number;
-  /** 最大并发会话数（LRU 上限） */
-  sessionMaxCount: number;
-  /** 会话空闲回收时间（毫秒） */
-  sessionIdleTimeoutMs: number;
-  /** 允许的 CORS 来源（逗号分隔） */
-  corsOrigins: string[];
-  /** 日志级别 */
-  logLevel: string;
-  // ===== OceanBase / MySQL 持久层（复用后端 OB_* 环境变量约定） =====
-  /** OceanBase OBProxy 地址 */
-  obHost: string;
-  /** OceanBase OBProxy 端口 */
-  obPort: number;
-  /** 数据库用户名（形如 user@tenant#cluster） */
-  obUser: string;
-  /** 数据库密码 */
-  obPassword: string;
-  /** 目标库名 */
-  obDatabase: string;
-  /** mysql2 连接池大小 */
-  dbPoolSize: number;
-  /** 节点唯一标识（跨节点会话锁归属；默认 主机名-随机短ID） */
-  nodeId: string;
-  /** 跨节点会话锁 TTL（毫秒，须覆盖最长单轮生成时间） */
-  sessionLockTtlMs: number;
-  /** 触发后台摘要的会话条目数阈值 */
-  sessionSummarizeThreshold: number;
-  /** 摘要后保留的近期条目数（compaction firstKeptEntryId 取第 N 条） */
-  sessionSummarizeKeep: number;
-  /** 用户偏好注入 system prompt 的最大字符数 */
-  memoryInjectMaxChars: number;
-  /** 是否启用用户偏好长期记忆（anonymous 身份始终豁免） */
-  userMemoryEnabled: boolean;
-  // ===== Redis 热缓存 / 分布式会话锁（连接现有实例） =====
-  /** Redis 连接 URL（redis://[password@]host:port/db） */
-  redisUrl: string;
-  /** 会话条目缓存滑动过期时间（毫秒） */
-  sessionCacheTtlMs: number;
 }
 
 function num(name: string, fallback: number): number {
@@ -111,55 +55,40 @@ function bool(name: string, fallback: boolean): boolean {
   return ['1', 'true', 'yes', 'on'].includes(raw.trim().toLowerCase());
 }
 
-/** 节点唯一标识：AGENT_NODE_ID 显式指定，否则 主机名-随机短ID（进程重启后变化，锁 TTL 自然过期） */
-function defaultNodeId(): string {
-  return `${os.hostname()}-${randomUUID().slice(0, 8)}`;
-}
-
 export function loadConfig(): AgentServerConfig {
-  const corsRaw = process.env.CORS_ORIGINS || '';
-  const corsOrigins = corsRaw
-    .split(',')
-    .map((s) => s.trim())
-    .filter(Boolean);
-
-  const proxyKey = str('WEALTH_ADVISOR_PROXY_KEY', '').trim();
+  const proxyKey = str('WEALTH_ADVISOR_PROXY_KEY', '');
   const gatewayUrl = str('WEALTH_ADVISOR_GATEWAY_URL', '').replace(/\/$/, '');
-  if (proxyKey && (!/^[\x21-\x7E]{32,}$/.test(proxyKey) || !/^https?:\/\/[^/]+$/.test(gatewayUrl))) {
-    throw new Error('Managed mode requires WEALTH_ADVISOR_PROXY_KEY and WEALTH_ADVISOR_GATEWAY_URL');
+  if (!/^[\x21-\x7E]{32,}$/.test(proxyKey) || !/^https?:\/\/[^/@]+$/.test(gatewayUrl)) {
+    throw new Error('Agent server requires WEALTH_ADVISOR_PROXY_KEY and WEALTH_ADVISOR_GATEWAY_URL');
+  }
+
+  const luminaMemoryLimit = num('LUMINA_PI_MEMORY_LIMIT', 20);
+  const luminaAgentId = str('LUMINA_PI_RUNTIME_AGENT_ID', '');
+  const luminaDb = {
+    host: str('LUMINA_PI_DB_HOST', ''),
+    port: num('LUMINA_PI_DB_PORT', 3306),
+    user: str('LUMINA_PI_DB_USER', ''),
+    password: process.env.LUMINA_PI_DB_PASSWORD ?? '',
+    database: str('LUMINA_PI_DB_NAME', 'lumina'),
+    tls: bool('LUMINA_PI_DB_TLS', false),
+  };
+  if (!/^[1-9]\d{0,18}$/.test(luminaAgentId) || !luminaDb.host || !luminaDb.user) {
+    throw new Error('Agent server requires LUMINA_PI_RUNTIME_AGENT_ID and Lumina database configuration');
+  }
+  if (!Number.isInteger(luminaMemoryLimit) || luminaMemoryLimit < 0 || luminaMemoryLimit > 100) {
+    throw new Error('LUMINA_PI_MEMORY_LIMIT must be an integer between 0 and 100');
   }
 
   return {
     proxyKey,
     gatewayUrl,
+    luminaMemoryLimit,
+    luminaAgentId,
+    luminaDb,
     port: num('PORT', 8003),
     backendUrl: str('BACKEND_URL', 'http://localhost:8002'),
-    llmApiKey: str('LLM_API_KEY', process.env.DASHSCOPE_API_KEY || ''),
-    llmBaseUrl: str('LLM_BASE_URL', 'https://dashscope.aliyuncs.com/compatible-mode/v1'),
-    llmModelName: str('LLM_MODEL_NAME', 'Qwen-Turbo-2025-04-28'),
-    llmTemperature: num('LLM_TEMPERATURE', 0.3),
     toolTimeoutMs: num('TOOL_TIMEOUT_MS', 600_000),
     mcpConnectTimeoutMs: num('MCP_CONNECT_TIMEOUT_MS', 30_000),
-    sessionMaxCount: num('SESSION_MAX_COUNT', 50),
-    sessionIdleTimeoutMs: num('SESSION_IDLE_TIMEOUT_MS', 30 * 60_000),
-    corsOrigins,
-    logLevel: str('LOG_LEVEL', 'info'),
-    // OceanBase / MySQL 持久层（默认值与 Python 后端 db.py 约定一致）
-    obHost: str('OB_HOST', '127.0.0.1'),
-    obPort: num('OB_PORT', 2883),
-    obUser: str('OB_USER', ''),
-    obPassword: str('OB_PASSWORD', ''),
-    obDatabase: str('OB_DATABASE', 'wealth_advisor'),
-    dbPoolSize: num('AGENT_DB_POOL_SIZE', 8),
-    nodeId: str('AGENT_NODE_ID', defaultNodeId()),
-    sessionLockTtlMs: num('SESSION_LOCK_TTL_MS', 15 * 60_000),
-    sessionSummarizeThreshold: num('SESSION_SUMMARIZE_THRESHOLD', 120),
-    sessionSummarizeKeep: num('SESSION_SUMMARIZE_KEEP', 40),
-    memoryInjectMaxChars: num('MEMORY_INJECT_MAX_CHARS', 2000),
-    userMemoryEnabled: bool('USER_MEMORY_ENABLED', true),
-    // Redis 热缓存 / 分布式锁（现有实例经 REDIS_URL 连接）
-    redisUrl: str('REDIS_URL', 'redis://127.0.0.1:6379'),
-    sessionCacheTtlMs: num('SESSION_CACHE_TTL_MS', 7 * 24 * 60 * 60_000),
   };
 }
 

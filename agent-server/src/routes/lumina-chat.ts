@@ -1,0 +1,157 @@
+import type { Request, Response } from 'express';
+import {
+  beginTurn,
+  cancelTurn,
+  commitTurn,
+  createManagedSession,
+  isTurnCancelled,
+  LuminaRuntimeError,
+  type RuntimeActor,
+  type RuntimeResult,
+} from '../lumina-runtime.js';
+import { encodeSse, PiEventConverter, type AgentSseEvent } from '../sse.js';
+
+function actor(req: Request): RuntimeActor {
+  return {
+    tenantId: req.get('X-Tenant-Id') ?? '',
+    userId: req.get('X-User-Id') ?? '',
+    authorization: req.get('Authorization'),
+  };
+}
+
+function runtimeError(res: Response, error: unknown) {
+  const status = error instanceof LuminaRuntimeError ? error.statusCode : 503;
+  const detail = status === 409 ? '会话正在生成'
+    : status === 404 ? '会话不存在，或投顾 Prompt 尚未发布'
+    : status === 403 ? '没有访问此投顾会话的权限' : 'Lumina 投顾服务暂不可用';
+  res.status(status).json({ detail });
+}
+
+export async function runLuminaChat(req: Request, res: Response, message: string, conversationId?: string) {
+  const identity = actor(req);
+  let turn;
+  try {
+    turn = await beginTurn(identity, message, conversationId);
+  } catch (error) {
+    runtimeError(res, error);
+    return;
+  }
+
+  const { context } = turn;
+
+  res.writeHead(200, {
+    'Content-Type': 'text/event-stream; charset=utf-8',
+    'Cache-Control': 'no-cache, no-transform',
+    'X-Accel-Buffering': 'no',
+  });
+
+  function write(event: AgentSseEvent) {
+    if (!res.destroyed && !res.writableEnded) res.write(encodeSse(event));
+  }
+  write({ event: 'session', session_id: context.conversationId });
+
+  const toolUsages: NonNullable<RuntimeResult['toolUsages']> = [];
+  const result: RuntimeResult = { status: 'INTERRUPTED', answer: '', toolUsages };
+  const pendingTools = new Map<string, { startedAt: number; inputChars: number }>();
+  let session: Awaited<ReturnType<typeof createManagedSession>>['session'] | undefined;
+  let unsubscribe: (() => void) | undefined;
+  let cancelled = res.destroyed;
+  let finished = false;
+  let polling = false;
+  let lastStopReason: string | undefined;
+
+  function abort() {
+    if (finished || cancelled) return;
+    cancelled = true;
+    void session?.abort().catch(() => {});
+  }
+  res.on('close', abort);
+  const interval = setInterval(async () => {
+    if (!res.destroyed && !res.writableEnded) res.write(': keepalive\n\n');
+    if (polling || cancelled || finished) return;
+    polling = true;
+    try {
+      if (await isTurnCancelled(identity, context)) abort();
+    } catch (error) {
+      if (error instanceof LuminaRuntimeError && [403, 404].includes(error.statusCode)) abort();
+      // 短暂网络失败时，下次轮询继续检查远端状态。
+    } finally {
+      polling = false;
+    }
+  }, 4000);
+
+  try {
+    const built = await createManagedSession(turn);
+    session = built.session;
+    const converter = new PiEventConverter(built.built.toolLabels);
+    unsubscribe = session.subscribe(event => {
+      if (event.type === 'tool_execution_start') {
+        pendingTools.set(event.toolCallId, {
+          startedAt: performance.now(),
+          inputChars: JSON.stringify(event.args ?? {}).length,
+        });
+      } else if (event.type === 'tool_execution_end') {
+        const start = pendingTools.get(event.toolCallId);
+        pendingTools.delete(event.toolCallId);
+        if (start && toolUsages.length < 100) {
+          toolUsages.push({
+            name: event.toolName,
+            success: !event.isError,
+            durationMs: Math.min(900_000, Math.round(performance.now() - start.startedAt)),
+            inputChars: start.inputChars,
+            resultChars: JSON.stringify(event.result ?? '').length,
+          });
+        }
+      }
+      for (const frame of converter.convert(event)) {
+        if (frame.event === 'done') continue;
+        if (frame.event === 'content_delta') result.answer += frame.delta;
+        if (frame.event === 'message_end') {
+          lastStopReason = frame.stop_reason;
+          if (frame.usage && (frame.usage.total_tokens > 0 || frame.usage.input > 0 || frame.usage.output > 0)) {
+            const input = Math.max(frame.usage.input, frame.usage.total_tokens - frame.usage.output);
+            result.inputTokens = (result.inputTokens ?? 0) + input;
+            result.outputTokens = (result.outputTokens ?? 0) + frame.usage.output;
+          }
+        }
+        write(frame);
+      }
+    });
+    if (!cancelled) await session.prompt(message);
+    if (!cancelled && lastStopReason === 'stop') {
+      result.status = 'COMPLETED';
+      const checkpoint = { runtime: 'pi', version: 1, entries: session.sessionManager.getEntries() } as const;
+      if (Buffer.byteLength(JSON.stringify(checkpoint)) <= 4 * 1024 * 1024) {
+        result.checkpoint = checkpoint;
+      }
+    }
+  } catch {
+    write({ event: 'error', error: '投顾执行失败' });
+  } finally {
+    finished = true;
+    clearInterval(interval);
+    res.off('close', abort);
+    unsubscribe?.();
+    session?.dispose();
+    try {
+      await commitTurn(identity, context, result).catch((error: unknown) => {
+        // 接收方可能已提交成功，请求重试沿用同一 turnId。
+        if (!(error instanceof LuminaRuntimeError) || error.statusCode < 500) throw error;
+        return commitTurn(identity, context, result);
+      });
+    } catch {
+      write({ event: 'error', error: '本轮结果保存失败' });
+    }
+    write({ event: 'done' });
+    res.end();
+  }
+}
+
+export async function stopLuminaChat(req: Request, res: Response, conversationId: string) {
+  try {
+    const stopped = await cancelTurn(actor(req), conversationId);
+    res.json({ stopped });
+  } catch (error) {
+    runtimeError(res, error);
+  }
+}
