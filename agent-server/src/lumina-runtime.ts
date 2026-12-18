@@ -1,7 +1,7 @@
 import { SessionManager } from '@earendil-works/pi-coding-agent';
-import { buildToolsFromIntegrations } from './integrations.js';
+import { buildLuminaTools } from './lumina-tools.js';
 import { loadMetadata, modelKey } from './lumina-metadata.js';
-import { createWealthAgentSession } from './pi-session.js';
+import { createWealthAgentSession, resolveWealthModel } from './pi-session.js';
 import { openConversationTurn, type RuntimeActor } from './lumina-turn-store.js';
 
 export { LuminaRuntimeError } from './lumina-metadata.js';
@@ -10,14 +10,24 @@ export { cancelTurn, commitTurn, isTurnCancelled, type RuntimeActor, type Runtim
 export async function beginTurn(actor: RuntimeActor, message: string, conversationId?: string) {
   const metadata = await loadMetadata(actor.tenantId);
   const apiKey = modelKey(metadata.providerId);
-  const tools = await buildToolsFromIntegrations(() => actor.authorization, metadata.allowedTools);
+  const resolved = await resolveWealthModel({ ...metadata, apiKey });
+  const toolUsage = { input: 0, output: 0 };
+  const tools = buildLuminaTools(metadata.tools, metadata.toolPrompts, actor.tabs ?? [], async (systemPrompt, task, signal) => {
+    const answer = await resolved.runtime.completeSimple(resolved.model, {
+      systemPrompt, messages: [{ role: 'user', content: task, timestamp: Date.now() }],
+    }, { signal });
+    toolUsage.input += Math.max(answer.usage.input, answer.usage.totalTokens - answer.usage.output);
+    toolUsage.output += answer.usage.output;
+    if (answer.stopReason === 'error' || answer.stopReason === 'aborted') throw new Error('工具模型调用失败');
+    return answer.content.filter(block => block.type === 'text').map(block => block.text).join('\n');
+  });
   const context = await openConversationTurn(actor, message, metadata, tools.toolNames, conversationId);
-  return { context, metadata, apiKey, tools };
+  return { context, metadata, resolved, toolUsage, tools };
 }
 
 type ManagedTurn = Awaited<ReturnType<typeof beginTurn>>;
 
-export function createManagedSession({ context, metadata, apiKey, tools }: ManagedTurn) {
+export function createManagedSession({ context, metadata, resolved, tools }: ManagedTurn) {
   const sessionManager = SessionManager.inMemory(process.cwd(), undefined, context.checkpoint?.entries);
   for (const item of context.history) {
     if (item.role === 'user') {
@@ -43,11 +53,7 @@ export function createManagedSession({ context, metadata, apiKey, tools }: Manag
   return createWealthAgentSession({
     sessionManager,
     prompt: metadata.prompt + toolSection + memorySection,
-    model: metadata.model,
-    baseUrl: metadata.baseUrl,
-    providerId: metadata.providerId,
-    parameters: metadata.parameters,
-    apiKey,
+    resolved,
     tools,
   });
 }

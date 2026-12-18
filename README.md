@@ -125,28 +125,23 @@
    │  Lumina Gateway 校验用户权限，转发 SSE
    ▼
 agent-server（Node.js :8003，Express + Pi SDK）
-   │  直读 Lumina 数据库配置和记忆，写入会话与用量
-   │  调用模型供应商和获授权的工具
+   │  直读 Lumina 数据库的模型、提示词、工具目录和记忆
+   │  写入会话、轮次、消息和用量
    ▼
-FastAPI 后端（:8002）
-   ├── /api/v1/fund-qa          私募基金问答
-   ├── /api/v1/research         投研分析（五阶段）
-   ├── /api/v1/wealth-advisor   财富顾问（混合路由）
-   ├── /api/v1/wealth-kb        财富知识库
-   └── /api/v1/finance-data     金融数据聚合（MCP 关键词路由，本系统新增）
+模型供应商、金融数据和智眸知识库
 ```
 
-### 内置工具
+### 工具目录
 
-| 工具名 | 说明 | 后端端点 |
-|---|---|---|
-| `fund_qa` | 私募基金合规规则问答 | `POST /api/v1/fund-qa` |
-| `research` | 行业/主题深度投研分析 | `POST /api/v1/research` |
-| `wealth_advisor` | 个性化财富管理咨询 | `POST /api/v1/wealth-advisor` |
-| `wealth_kb` | 金融概念/产品知识检索 | `POST /api/v1/wealth-kb` |
-| `finance_data` | 实时行情/财务/宏观数据（MCP 聚合路由） | `POST /api/v1/finance-data` |
+五个投顾工具由 Lumina 的 `lumina_tool_definition` 管理。系统管理员在工具监控页维护定义，Agent 管理页为具体 Agent 选用工具。各工具的子流程提示词通过 Lumina Prompt 管理。
 
-安全说明：Web 场景下 pi 内置编码工具（bash/edit/write 等）全部禁用，按 Lumina Agent 授权启用上述工具和已配置的只读 MCP 工具。
+| 工具名 | 能力 |
+|---|---|
+| `fund_qa` | 基金规则和合规问答 |
+| `research` | 感知、建模、推理、决策、报告五阶段投研 |
+| `wealth_advisor` | 按问题复杂度选择快速回答或多阶段财富管理分析 |
+| `wealth_kb` | 智眸知识库查询 |
+| `finance_data` | 行情、财务、宏观和资讯聚合 |
 
 ### SSE 事件契约
 

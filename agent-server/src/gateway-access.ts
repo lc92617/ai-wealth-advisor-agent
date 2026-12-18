@@ -20,10 +20,9 @@ export const verifyGatewayIdentity: RequestHandler = (req, res, next) => {
   next();
 };
 
-export function requireAgentAccess(administrator = false): RequestHandler {
+export function requireAgentAccess(): RequestHandler {
   return (req, res, next) => {
-    if (!req.get('X-Wealth-Advisor-Tabs')?.split(',').includes('agent')
-        || (administrator && req.get('X-Wealth-Advisor-Admin') !== 'true')) {
+    if (!req.get('X-Wealth-Advisor-Tabs')?.split(',').includes('agent')) {
       res.sendStatus(403);
       return;
     }

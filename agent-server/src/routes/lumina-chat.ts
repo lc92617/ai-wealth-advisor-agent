@@ -15,7 +15,7 @@ function actor(req: Request): RuntimeActor {
   return {
     tenantId: req.get('X-Tenant-Id') ?? '',
     userId: req.get('X-User-Id') ?? '',
-    authorization: req.get('Authorization'),
+    tabs: req.get('X-Wealth-Advisor-Tabs')?.split(',') ?? [],
   };
 }
 
@@ -133,6 +133,10 @@ export async function runLuminaChat(req: Request, res: Response, message: string
     res.off('close', abort);
     unsubscribe?.();
     session?.dispose();
+    if (turn.toolUsage.input || turn.toolUsage.output) {
+      result.inputTokens = (result.inputTokens ?? 0) + turn.toolUsage.input;
+      result.outputTokens = (result.outputTokens ?? 0) + turn.toolUsage.output;
+    }
     try {
       await commitTurn(identity, context, result).catch((error: unknown) => {
         // 接收方可能已提交成功，请求重试沿用同一 turnId。

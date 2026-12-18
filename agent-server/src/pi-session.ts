@@ -8,7 +8,7 @@ import {
   ModelRuntime,
   type SessionManager,
 } from '@earendil-works/pi-coding-agent';
-import type { BuiltTools } from './integrations.js';
+import type { BuiltTools } from './lumina-tools.js';
 
 let modelRuntime: Promise<ModelRuntime> | undefined;
 let agentDir: string | undefined;
@@ -41,10 +41,7 @@ function samplingParams(parameters: Record<string, unknown>): Record<string, num
   return result;
 }
 
-interface CreateWealthSessionOptions {
-  sessionManager: SessionManager;
-  prompt: string;
-  tools: BuiltTools;
+interface ModelOptions {
   model: string;
   baseUrl: string;
   providerId: string;
@@ -52,7 +49,7 @@ interface CreateWealthSessionOptions {
   parameters: Record<string, unknown>;
 }
 
-export async function createWealthAgentSession(options: CreateWealthSessionOptions) {
+export async function resolveWealthModel(options: ModelOptions) {
   const runtime = await getModelRuntime();
   const fingerprint = createHash('sha256')
     .update(JSON.stringify([options.model, options.baseUrl, options.parameters]))
@@ -81,6 +78,18 @@ export async function createWealthAgentSession(options: CreateWealthSessionOptio
   const model = runtime.getModel(provider, options.model);
   if (!model) throw new Error('Lumina 配置的投顾模型注册失败');
 
+  return { runtime, model };
+}
+
+interface CreateWealthSessionOptions {
+  sessionManager: SessionManager;
+  prompt: string;
+  tools: BuiltTools;
+  resolved: Awaited<ReturnType<typeof resolveWealthModel>>;
+}
+
+export async function createWealthAgentSession(options: CreateWealthSessionOptions) {
+  const { runtime, model } = options.resolved;
   const cwd = process.cwd();
   const loader = new DefaultResourceLoader({
     cwd,

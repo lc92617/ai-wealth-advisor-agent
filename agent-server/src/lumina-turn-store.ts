@@ -7,7 +7,7 @@ import { getLuminaPool, LuminaRuntimeError, type AgentMetadata } from './lumina-
 export interface RuntimeActor {
   tenantId: string;
   userId: string;
-  authorization?: string;
+  tabs?: string[];
 }
 
 export interface RuntimeCheckpoint {

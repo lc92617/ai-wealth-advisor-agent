@@ -3,7 +3,6 @@ import { test } from 'node:test';
 import type { Request, RequestHandler, Response } from 'express';
 const proxyKey = 'test-gateway-key-for-agent-0123456789';
 process.env.WEALTH_ADVISOR_PROXY_KEY = proxyKey;
-process.env.WEALTH_ADVISOR_GATEWAY_URL = 'http://gateway';
 process.env.LUMINA_PI_RUNTIME_AGENT_ID = '99';
 process.env.LUMINA_PI_DB_HOST = 'mysql';
 process.env.LUMINA_PI_DB_USER = 'pi-database';
@@ -43,13 +42,11 @@ test('chat checks gateway identity and keeps health private', () => {
   assert.equal(result(internalHealthOnly, headers, '/api/agent/health/'), 404);
 });
 
-test('chat requires the Agent tab and integrations also require administrator access', () => {
+test('chat requires the Agent tab', () => {
 
   const grants = { 'x-wealth-advisor-tabs': 'research,agent' };
   assert.equal(result(requireAgentAccess(), { 'x-wealth-advisor-tabs': 'research' }), 403);
   assert.equal(result(requireAgentAccess(), grants), 200);
-  assert.equal(result(requireAgentAccess(true), grants), 403);
-  assert.equal(result(requireAgentAccess(true), { ...grants, 'x-wealth-advisor-admin': 'true' }), 200);
 });
 
 test('configuration requires gateway identity and a Lumina database', (context) => {

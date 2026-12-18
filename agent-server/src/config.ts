@@ -27,8 +27,6 @@ for (const envPath of envCandidates) {
 
 export interface AgentServerConfig {
   port: number;
-  backendUrl: string;
-  gatewayUrl: string;
   proxyKey: string;
   luminaMemoryLimit: number;
   luminaAgentId: string;
@@ -57,9 +55,8 @@ function bool(name: string, fallback: boolean): boolean {
 
 export function loadConfig(): AgentServerConfig {
   const proxyKey = str('WEALTH_ADVISOR_PROXY_KEY', '');
-  const gatewayUrl = str('WEALTH_ADVISOR_GATEWAY_URL', '').replace(/\/$/, '');
-  if (!/^[\x21-\x7E]{32,}$/.test(proxyKey) || !/^https?:\/\/[^/@]+$/.test(gatewayUrl)) {
-    throw new Error('Agent server requires WEALTH_ADVISOR_PROXY_KEY and WEALTH_ADVISOR_GATEWAY_URL');
+  if (!/^[\x21-\x7E]{32,}$/.test(proxyKey)) {
+    throw new Error('Agent server requires WEALTH_ADVISOR_PROXY_KEY');
   }
 
   const luminaMemoryLimit = num('LUMINA_PI_MEMORY_LIMIT', 20);
@@ -81,12 +78,10 @@ export function loadConfig(): AgentServerConfig {
 
   return {
     proxyKey,
-    gatewayUrl,
     luminaMemoryLimit,
     luminaAgentId,
     luminaDb,
     port: num('PORT', 8003),
-    backendUrl: str('BACKEND_URL', 'http://localhost:8002'),
     toolTimeoutMs: num('TOOL_TIMEOUT_MS', 600_000),
     mcpConnectTimeoutMs: num('MCP_CONNECT_TIMEOUT_MS', 30_000),
   };

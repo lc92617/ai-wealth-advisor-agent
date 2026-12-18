@@ -30,7 +30,7 @@ function modelResponse(step: number): Response {
 
 test('Pi 仅通过数据库访问 Lumina 并原子提交轮次、消息和用量', async t => {
   process.env.WEALTH_ADVISOR_PROXY_KEY = 'a'.repeat(32);
-  process.env.WEALTH_ADVISOR_GATEWAY_URL = 'http://gateway';
+  process.env.LUMINA_PI_TOOL_URL_FINANCE_TEST = 'https://data.example/api';
   process.env.LUMINA_PI_RUNTIME_AGENT_ID = '99';
   process.env.LUMINA_PI_DB_HOST = 'mysql';
   process.env.LUMINA_PI_DB_USER = 'pi-database';
@@ -45,7 +45,7 @@ test('Pi 仅通过数据库访问 Lumina 并原子提交轮次、消息和用量
   const toolUsages: unknown[][] = [];
   const events: string[] = [];
   const queries: string[] = [];
-  const actor = { tenantId: '9', userId: '12' };
+  const actor = { tenantId: '9', userId: '12', tabs: ['agent'] };
   let conversationUuid: string;
   let promptVersion = 0;
   let messageCount = 0;
@@ -72,6 +72,14 @@ test('Pi 仅通过数据库访问 Lumina 并原子提交轮次、消息和用量
         assert.doesNotMatch(sql, /api_key/i);
         return [[{ default_model: 'test-model', base_url: 'https://model.example/v1',
           default_params: '{"temperature":0.2,"maxTokens":2048}' }]];
+      }
+      if (sql.includes('FROM lumina_tool_definition')) {
+        assert.deepEqual(parameters, ['9', '9']);
+        return [[{
+          name: 'finance_data', label: '金融数据', description: '查询金融数据', kind: 'FLOW', enabled: 1,
+          parameters: { type: 'object', properties: { query: { type: 'string' } }, required: ['query'] },
+          config: { endpointEnv: 'LUMINA_PI_TOOL_URL_FINANCE_TEST', flows: { search: '1' }, requiredTab: 'agent' },
+        }]];
       }
       if (sql.includes('FROM lumina_prompt')) {
         assert.deepEqual(parameters, ['advisor', '9', '9']);
@@ -168,19 +176,20 @@ test('Pi 仅通过数据库访问 Lumina 并原子提交轮次、消息和用量
       modelMessages.push(JSON.stringify(body.messages));
       return modelResponse(modelCalls++);
     }
-    assert.equal(url.hostname, 'gateway', 'Pi uses no Lumina HTTP endpoints');
-    assert.equal(url.pathname, '/wealth-advisor/api/v1/finance-data');
-    assert.equal(upstream.headers.get('Authorization'), 'Bearer user-token');
-    assert.deepEqual(await upstream.json(), { query: '示例' });
+    assert.equal(url.hostname, 'data.example', 'Pi calls the configured data provider directly');
+    assert.equal(url.pathname, '/api');
+    assert.equal(upstream.headers.get('Authorization'), null);
+    assert.equal(url.searchParams.get('flowId'), '1');
+    assert.deepEqual(JSON.parse(url.searchParams.get('inputVariableValue')!), { query: '示例' });
     toolCalls++;
-    return Response.json({ result: '工具结果' });
+    return Response.json({ code: 0, data: { text: '工具结果' } });
   });
 
   const { runLuminaChat } = await import('./routes/lumina-chat.js');
   const store = await import('./lumina-turn-store.js');
   const runtime = await import('./lumina-runtime.js');
   const headers: Record<string, string> = {
-    'X-Tenant-Id': actor.tenantId, 'X-User-Id': actor.userId, Authorization: 'Bearer user-token',
+    'X-Tenant-Id': actor.tenantId, 'X-User-Id': actor.userId, 'X-Wealth-Advisor-Tabs': 'agent',
   };
   const request = { get: (name: string) => headers[name] } as Request;
   function response(): ExpressResponse {
