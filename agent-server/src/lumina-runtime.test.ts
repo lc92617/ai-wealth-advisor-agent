@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createCipheriv, createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import test from 'node:test';
 import mysql from 'mysql2/promise';
@@ -31,10 +32,17 @@ function modelResponse(step: number): Response {
 test('Pi 仅通过数据库访问 Lumina 并原子提交轮次、消息和用量', async t => {
   process.env.WEALTH_ADVISOR_PROXY_KEY = 'a'.repeat(32);
   process.env.LUMINA_PI_TOOL_URL_FINANCE_TEST = 'https://data.example/api';
-  process.env.LUMINA_PI_RUNTIME_AGENT_ID = '99';
   process.env.LUMINA_PI_DB_HOST = 'mysql';
   process.env.LUMINA_PI_DB_USER = 'pi-database';
-  process.env.LUMINA_PI_MODEL_KEY_7 = 'provider-model-key';
+  const encryptionKey = 'test-shared-crypto-key';
+  process.env.LUMINA_CRYPTO_KEY = encryptionKey;
+  let providerApiKey = 'provider-model-key';
+  function encryptedCredential() {
+    const iv = Buffer.alloc(12, 1);
+    const key = createHash('sha256').update(encryptionKey).digest();
+    const cipher = createCipheriv('aes-256-gcm', key, iv);
+    return Buffer.concat([iv, cipher.update(providerApiKey, 'utf8'), cipher.final(), cipher.getAuthTag()]).toString('base64');
+  }
 
   type Turn = {
     turn_id: string; status: string; live: number; user_message: string; tool_names: string;
@@ -45,7 +53,7 @@ test('Pi 仅通过数据库访问 Lumina 并原子提交轮次、消息和用量
   const toolUsages: unknown[][] = [];
   const events: string[] = [];
   const queries: string[] = [];
-  const actor = { tenantId: '9', userId: '12', tabs: ['agent'] };
+  const actor = { agentId: '99', tenantId: '9', userId: '12', tabs: ['agent'] };
   let conversationUuid: string;
   let promptVersion = 0;
   let messageCount = 0;
@@ -63,18 +71,36 @@ test('Pi 仅通过数据库访问 Lumina 并原子提交轮次、消息和用量
     execute: async (sql: string, parameters: unknown[]) => {
       queries.push(sql);
       if (sql.includes('FROM lumina_agent')) {
-        assert.deepEqual(parameters, ['99', '9']);
-        return [[{ external_config: '{"protocol":"PI_RUNTIME","runtimeProviderId":"7","runtimePromptName":"advisor"}',
-          tools: 'finance_data' }]];
+        assert.match(sql, /PI_RUNTIME/);
+        if (!sql.includes('SELECT external_config')) {
+          assert.match(sql, /tenant_id = 0 AND runtime_key = \?/);
+          assert.deepEqual(parameters, ['wealth-workbench']);
+          return [[{ id: '99' }]];
+        }
+        const [id, tenant, workspaceKey] = parameters;
+        assert.equal(workspaceKey, 'wealth-workbench');
+        if (id !== '99' && !(tenant === '9' && id === '1001')) return [[]];
+        const dedicated = id === '99';
+        return [[{
+          external_config: JSON.stringify({
+            protocol: 'PI_RUNTIME', runtimePromptName: 'advisor', runtimeProviderId: dedicated ? undefined : '7',
+          }),
+          llm_config: dedicated ? JSON.stringify({
+            modelType: 'openai', modelName: 'test-model', baseUrl: 'https://model.example/v1', temperature: 0.2, maxTokens: 2048,
+          }) : null,
+          api_key_enc: dedicated ? encryptedCredential() : null,
+          tools: 'finance_data',
+          config_tenant_id: '0',
+        }]];
       }
       if (sql.includes('FROM lumina_llm_provider')) {
-        assert.deepEqual(parameters, ['7', '9']);
-        assert.doesNotMatch(sql, /api_key/i);
+        assert.deepEqual(parameters, ['7', '0']);
+        assert.match(sql, /api_key_enc/);
         return [[{ default_model: 'test-model', base_url: 'https://model.example/v1',
-          default_params: '{"temperature":0.2,"maxTokens":2048}' }]];
+          default_params: '{"temperature":0.2,"maxTokens":2048}', api_key_enc: encryptedCredential() }]];
       }
       if (sql.includes('FROM lumina_tool_definition')) {
-        assert.deepEqual(parameters, ['9', '9']);
+        assert.deepEqual(parameters, ['0', '0']);
         return [[{
           name: 'finance_data', label: '金融数据', description: '查询金融数据', kind: 'FLOW', enabled: 1,
           parameters: { type: 'object', properties: { query: { type: 'string' } }, required: ['query'] },
@@ -82,7 +108,7 @@ test('Pi 仅通过数据库访问 Lumina 并原子提交轮次、消息和用量
         }]];
       }
       if (sql.includes('FROM lumina_prompt')) {
-        assert.deepEqual(parameters, ['advisor', '9', '9']);
+        assert.deepEqual(parameters, ['advisor', '0', '0']);
         promptVersion++;
         return [[{ id: '11', version: promptVersion, content: `第${promptVersion}版提示词` }]];
       }
@@ -101,7 +127,7 @@ test('Pi 仅通过数据库访问 Lumina 并原子提交轮次、消息和用量
       }
       if (sql.includes('INSERT INTO lumina_pi_runtime_turn')) {
         assert.deepEqual(parameters.slice(1, 3), ['9', '100']);
-        assert.deepEqual(parameters.slice(4), ['7', 'test-model', `11:${promptVersion}`, 'finance_data']);
+        assert.deepEqual(parameters.slice(4), ['0', 'test-model', `11:${promptVersion}`, 'finance_data']);
         turns.push({ turn_id: String(parameters[0]), status: 'RUNNING', live: 1,
           user_message: String(parameters[3]), tool_names: String(parameters[7]), checkpoint: null });
         return [{}];
@@ -169,7 +195,7 @@ test('Pi 仅通过数据库访问 Lumina 并原子提交轮次、消息和用量
     assert.equal(upstream.headers.get('X-Pi-Runtime-Key'), null);
     if (url.hostname === 'model.example') {
       assert.equal(url.pathname, '/v1/chat/completions');
-      assert.equal(upstream.headers.get('Authorization'), 'Bearer provider-model-key');
+      assert.equal(upstream.headers.get('Authorization'), 'Bearer ' + providerApiKey);
       const body = await upstream.json() as { model: string; messages: unknown[]; temperature: number };
       assert.equal(body.model, 'test-model');
       assert.equal(body.temperature, 0.2);
@@ -187,6 +213,9 @@ test('Pi 仅通过数据库访问 Lumina 并原子提交轮次、消息和用量
 
   const { runLuminaChat } = await import('./routes/lumina-chat.js');
   const store = await import('./lumina-turn-store.js');
+  const { getWorkspaceAgent } = await import('./lumina-metadata.js');
+  assert.deepEqual(await getWorkspaceAgent('wealth-workbench'), { id: '99' });
+  await assert.rejects(getWorkspaceAgent('another-workbench'), { statusCode: 404 });
   const runtime = await import('./lumina-runtime.js');
   const headers: Record<string, string> = {
     'X-Tenant-Id': actor.tenantId, 'X-User-Id': actor.userId, 'X-Wealth-Advisor-Tabs': 'agent',
@@ -209,8 +238,9 @@ test('Pi 仅通过数据库访问 Lumina 并原子提交轮次、消息和用量
     }) as unknown as ExpressResponse;
   }
 
-  await runLuminaChat(request, response(), '第一轮问题');
-  await runLuminaChat(request, response(), '第二轮问题', conversationUuid!);
+  await runLuminaChat(request, response(), actor.agentId, '第一轮问题');
+  providerApiKey = 'rotated-model-key';
+  await runLuminaChat(request, response(), actor.agentId, '第二轮问题', conversationUuid!);
   assert.equal(toolCalls, 1);
   assert.equal(modelCalls, 3);
   assert.match(modelMessages[0], /第1版提示词/);
@@ -230,6 +260,13 @@ test('Pi 仅通过数据库访问 Lumina 并原子提交轮次、消息和用量
   const third = await runtime.beginTurn(actor, '第三轮问题', conversationUuid!);
   await assert.rejects(runtime.beginTurn(actor, '重复发送', conversationUuid!), { statusCode: 409 });
   await assert.rejects(runtime.beginTurn({ ...actor, userId: '13' }, '越权续聊', conversationUuid!), { statusCode: 404 });
+  await assert.rejects(runtime.beginTurn({ ...actor, agentId: '1001' }, '切换 Agent 后续用旧会话', conversationUuid!),
+    { statusCode: 404 });
+  await assert.rejects(store.cancelTurn({ ...actor, agentId: '1001' }, conversationUuid!), { statusCode: 404 });
+  await assert.rejects(runtime.beginTurn({ ...actor, agentId: '1001', tenantId: '19' }, '跨租户选择普通 Agent'),
+    { statusCode: 403 });
+  await assert.rejects(runtime.beginTurn({ ...actor, tenantId: '19' }, '跨租户续聊工作台 Agent', conversationUuid!),
+    { statusCode: 404 });
   assert.equal(await store.cancelTurn(actor, conversationUuid!), true);
   assert.equal(await store.isTurnCancelled(actor, third.context), true);
   assert.equal(cancelledChecks, 1);

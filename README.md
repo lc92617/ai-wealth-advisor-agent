@@ -145,14 +145,14 @@ agent-server（Node.js :8003，Express + Pi SDK）
 
 ### SSE 事件契约
 
-`POST /api/agent/chat`（body: `{message, session_id?}`）返回 SSE 流，事件类型：
-`session`（会话确认）→ `content_delta`（文本增量）→ `tool_use` / `tool_result`（工具卡片）→ `done`；出错时发送 `error` 事件。用户断开连接即自动中止生成，也可 `POST /api/agent/chat/stop` 显式停止。
+`POST /api/agent/chat`（body: `{agent_id, message, session_id?}`）返回 SSE 流，事件类型：
+`session`（会话确认）→ `content_delta`（文本增量）→ `tool_use` / `tool_result`（工具卡片）→ `done`；出错时发送 `error` 事件。用户断开连接即自动中止生成，也可 `POST /api/agent/chat/stop` 显式停止，请求体包含 `agent_id` 和 `session_id`。
 
 ### 启动和部署
 
 完整的投顾聊天通过 Lumina Gateway 启动。使用 Lumina 根目录的
 `docker-compose.yml` 和 `docker-compose.wealth-advisor.yml`，配置
-`LUMINA_PI_RUNTIME_AGENT_ID`、Lumina 数据库连接和按供应商 ID 设置的模型密钥。
+Lumina 数据库连接及与 Lumina 一致的 `LUMINA_CRYPTO_KEY`。模型配置沿用 Lumina Agent 的 LLM 配置，模型 API Key 在该 Agent 中加密保存。财富工作台固定读取 `wealth-workbench` 对应的 Agent ID，并在对话请求中传入 `agent_id`。
 数据库权限、变量和迁移步骤见 [投顾共享运行时部署说明](../docs/zh/deployment/投顾共享运行时.md)。
 
 本目录的 Compose 文件可用于构建 Python 后端和静态前端。

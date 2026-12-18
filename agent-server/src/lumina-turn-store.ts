@@ -5,6 +5,7 @@ import { config } from './config.js';
 import { getLuminaPool, LuminaRuntimeError, type AgentMetadata } from './lumina-metadata.js';
 
 export interface RuntimeActor {
+  agentId: string;
   tenantId: string;
   userId: string;
   tabs?: string[];
@@ -53,7 +54,8 @@ interface MemoryRow extends RowDataPacket {
 }
 
 function validateActor(actor: RuntimeActor) {
-  if (!/^\d{1,19}$/.test(actor.tenantId) || !/^[1-9]\d{0,18}$/.test(actor.userId)) {
+  if (!/^\d{1,19}$/.test(actor.tenantId) || !/^[1-9]\d{0,18}$/.test(actor.userId)
+      || !/^[1-9]\d{0,18}$/.test(actor.agentId)) {
     throw new LuminaRuntimeError(403);
   }
 }
@@ -80,9 +82,9 @@ async function lockConversation(connection: PoolConnection, actor: RuntimeActor,
   if (!/^[a-zA-Z0-9_-]{1,64}$/.test(uuid)) throw new LuminaRuntimeError(400);
   const [[row]] = await connection.execute<ConversationRow[]>(
     `SELECT CAST(conversation_id AS CHAR) id FROM lumina_conversation
-     WHERE conversation_uuid = ? AND tenant_id = ? AND agent_id = ? AND user_id = ?
+     WHERE conversation_uuid = ? AND tenant_id = ? AND agent_id = CAST(? AS UNSIGNED) AND user_id = ?
        AND status = 1 AND deleted = 0 FOR UPDATE`,
-    [uuid, actor.tenantId, config.luminaAgentId, actor.userId],
+    [uuid, actor.tenantId, actor.agentId, actor.userId],
   );
   if (!row) throw new LuminaRuntimeError(404);
   return row.id;
@@ -120,7 +122,7 @@ export async function openConversationTurn(
     if (!conversationId) {
       await connection.execute(
         'INSERT INTO lumina_conversation (conversation_uuid, tenant_id, agent_id, user_id, title) VALUES (?, ?, ?, ?, ?)',
-        [uuid, actor.tenantId, config.luminaAgentId, actor.userId, Array.from(message).slice(0, 80).join('')],
+        [uuid, actor.tenantId, actor.agentId, actor.userId, Array.from(message).slice(0, 80).join('')],
       );
     }
     const conversation = await lockConversation(connection, actor, uuid);
@@ -142,8 +144,8 @@ export async function openConversationTurn(
     );
     const [memories] = await connection.execute<MemoryRow[]>(
       `SELECT content FROM lumina_long_term_memory WHERE tenant_id = ? AND user_id = ?
-       AND (agent_id = ? OR agent_id IS NULL) ORDER BY importance DESC, create_time DESC, id DESC LIMIT ?`,
-      [actor.tenantId, actor.userId, config.luminaAgentId, config.luminaMemoryLimit],
+       AND (agent_id = CAST(? AS UNSIGNED) OR agent_id IS NULL) ORDER BY importance DESC, create_time DESC, id DESC LIMIT ?`,
+      [actor.tenantId, actor.userId, actor.agentId, config.luminaMemoryLimit],
     );
     const checkpoint = readCheckpoint(previous?.checkpoint);
     let history: RuntimeContext['history'] = [];
@@ -215,7 +217,7 @@ export async function commitTurn(actor: RuntimeActor, context: RuntimeContext, r
         `INSERT INTO lumina_tool_usage
          (agent_id, tenant_id, tool_name, success, duration_ms, input_chars, result_chars) VALUES ${placeholders}`,
         usages.flatMap(usage => [
-          config.luminaAgentId, actor.tenantId, usage.name, usage.success ? 1 : 0,
+          actor.agentId, actor.tenantId, usage.name, usage.success ? 1 : 0,
           usage.durationMs, usage.inputChars, usage.resultChars,
         ]),
       );
@@ -242,9 +244,9 @@ export async function isTurnCancelled(actor: RuntimeActor, context: RuntimeConte
     const [[turn]] = await getLuminaPool().execute<TurnRow[]>(
       `SELECT t.status, t.expires_at > CURRENT_TIMESTAMP AS live FROM lumina_pi_runtime_turn t
        JOIN lumina_conversation c ON t.conversation_id = c.conversation_id AND t.tenant_id = c.tenant_id
-       WHERE t.turn_id = ? AND c.conversation_uuid = ? AND c.tenant_id = ? AND c.agent_id = ? AND c.user_id = ?
+       WHERE t.turn_id = ? AND c.conversation_uuid = ? AND c.tenant_id = ? AND c.agent_id = CAST(? AS UNSIGNED) AND c.user_id = ?
        AND c.status = 1 AND c.deleted = 0 AND t.deleted = 0`,
-      [context.turnId, context.conversationId, actor.tenantId, config.luminaAgentId, actor.userId],
+      [context.turnId, context.conversationId, actor.tenantId, actor.agentId, actor.userId],
     );
     if (!turn) throw new LuminaRuntimeError(404);
     return turn.status !== 'RUNNING' || !turn.live;
@@ -252,4 +254,41 @@ export async function isTurnCancelled(actor: RuntimeActor, context: RuntimeConte
     if (error instanceof LuminaRuntimeError) throw error;
     throw new LuminaRuntimeError(503);
   }
+}
+
+export async function listPiConversations(actor: RuntimeActor) {
+  validateActor(actor);
+  const [rows] = await getLuminaPool().execute<RowDataPacket[]>(
+    `SELECT conversation_uuid AS id, title, update_time AS updatedAt, message_count AS messageCount
+     FROM lumina_conversation
+     WHERE tenant_id = ? AND agent_id = CAST(? AS UNSIGNED) AND user_id = ? AND status = 1 AND deleted = 0
+       AND EXISTS (SELECT 1 FROM lumina_pi_runtime_turn t
+         WHERE t.conversation_id = lumina_conversation.conversation_id
+           AND t.tenant_id = lumina_conversation.tenant_id AND t.deleted = 0)
+     ORDER BY update_time DESC, conversation_id DESC LIMIT 50`,
+    [actor.tenantId, actor.agentId, actor.userId],
+  );
+  return rows;
+}
+
+export async function listPiMessages(actor: RuntimeActor, uuid: string) {
+  if (!/^[a-zA-Z0-9_-]{1,64}$/.test(uuid)) throw new LuminaRuntimeError(400);
+  validateActor(actor);
+  const [[conversation]] = await getLuminaPool().execute<ConversationRow[]>(
+    `SELECT CAST(conversation_id AS CHAR) id FROM lumina_conversation
+     WHERE conversation_uuid = ? AND tenant_id = ? AND agent_id = CAST(? AS UNSIGNED) AND user_id = ?
+       AND status = 1 AND deleted = 0
+       AND EXISTS (SELECT 1 FROM lumina_pi_runtime_turn t
+         WHERE t.conversation_id = lumina_conversation.conversation_id
+           AND t.tenant_id = lumina_conversation.tenant_id AND t.deleted = 0)`,
+    [uuid, actor.tenantId, actor.agentId, actor.userId],
+  );
+  if (!conversation) throw new LuminaRuntimeError(404);
+  const [messages] = await getLuminaPool().execute<HistoryRow[]>(
+    `SELECT role, content FROM lumina_message
+     WHERE conversation_id = ? AND role IN ('user', 'assistant') AND content IS NOT NULL
+     ORDER BY message_id DESC LIMIT 200`,
+    [conversation.id],
+  );
+  return messages.reverse();
 }

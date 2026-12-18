@@ -29,7 +29,6 @@ export interface AgentServerConfig {
   port: number;
   proxyKey: string;
   luminaMemoryLimit: number;
-  luminaAgentId: string;
   luminaDb: { host: string; port: number; user: string; password: string; database: string; tls: boolean };
   toolTimeoutMs: number;
   mcpConnectTimeoutMs: number;
@@ -60,7 +59,6 @@ export function loadConfig(): AgentServerConfig {
   }
 
   const luminaMemoryLimit = num('LUMINA_PI_MEMORY_LIMIT', 20);
-  const luminaAgentId = str('LUMINA_PI_RUNTIME_AGENT_ID', '');
   const luminaDb = {
     host: str('LUMINA_PI_DB_HOST', ''),
     port: num('LUMINA_PI_DB_PORT', 3306),
@@ -69,8 +67,8 @@ export function loadConfig(): AgentServerConfig {
     database: str('LUMINA_PI_DB_NAME', 'lumina'),
     tls: bool('LUMINA_PI_DB_TLS', false),
   };
-  if (!/^[1-9]\d{0,18}$/.test(luminaAgentId) || !luminaDb.host || !luminaDb.user) {
-    throw new Error('Agent server requires LUMINA_PI_RUNTIME_AGENT_ID and Lumina database configuration');
+  if (!luminaDb.host || !luminaDb.user) {
+    throw new Error('Agent server requires Lumina database configuration');
   }
   if (!Number.isInteger(luminaMemoryLimit) || luminaMemoryLimit < 0 || luminaMemoryLimit > 100) {
     throw new Error('LUMINA_PI_MEMORY_LIMIT must be an integer between 0 and 100');
@@ -79,7 +77,6 @@ export function loadConfig(): AgentServerConfig {
   return {
     proxyKey,
     luminaMemoryLimit,
-    luminaAgentId,
     luminaDb,
     port: num('PORT', 8003),
     toolTimeoutMs: num('TOOL_TIMEOUT_MS', 600_000),

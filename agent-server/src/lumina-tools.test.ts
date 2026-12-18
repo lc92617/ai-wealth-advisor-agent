@@ -3,7 +3,6 @@ import test from 'node:test';
 import type { ToolDefinition } from './lumina-tools.js';
 
 process.env.WEALTH_ADVISOR_PROXY_KEY = 'a'.repeat(32);
-process.env.LUMINA_PI_RUNTIME_AGENT_ID = '99';
 process.env.LUMINA_PI_DB_HOST = 'mysql';
 process.env.LUMINA_PI_DB_USER = 'pi-database';
 

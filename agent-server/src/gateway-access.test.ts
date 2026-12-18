@@ -3,7 +3,6 @@ import { test } from 'node:test';
 import type { Request, RequestHandler, Response } from 'express';
 const proxyKey = 'test-gateway-key-for-agent-0123456789';
 process.env.WEALTH_ADVISOR_PROXY_KEY = proxyKey;
-process.env.LUMINA_PI_RUNTIME_AGENT_ID = '99';
 process.env.LUMINA_PI_DB_HOST = 'mysql';
 process.env.LUMINA_PI_DB_USER = 'pi-database';
 

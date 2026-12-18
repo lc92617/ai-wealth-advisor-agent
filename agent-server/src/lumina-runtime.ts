@@ -8,8 +8,8 @@ export { LuminaRuntimeError } from './lumina-metadata.js';
 export { cancelTurn, commitTurn, isTurnCancelled, type RuntimeActor, type RuntimeResult } from './lumina-turn-store.js';
 
 export async function beginTurn(actor: RuntimeActor, message: string, conversationId?: string) {
-  const metadata = await loadMetadata(actor.tenantId);
-  const apiKey = modelKey(metadata.providerId);
+  const metadata = await loadMetadata(actor.tenantId, actor.agentId);
+  const apiKey = modelKey(metadata);
   const resolved = await resolveWealthModel({ ...metadata, apiKey });
   const toolUsage = { input: 0, output: 0 };
   const tools = buildLuminaTools(metadata.tools, metadata.toolPrompts, actor.tabs ?? [], async (systemPrompt, task, signal) => {

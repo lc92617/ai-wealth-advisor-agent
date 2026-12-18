@@ -23,7 +23,7 @@ app.get('/api/agent/health', internalHealthOnly, async (_req, res) => {
 app.use('/api/agent', createAgentRouter());
 
 const server = app.listen(config.port, () => {
-  console.log(`[agent-server] listening on :${config.port}, Lumina agent: ${config.luminaAgentId}`);
+  console.log(`[agent-server] listening on :${config.port}`);
 });
 
 function shutdown() {

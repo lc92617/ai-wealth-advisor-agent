@@ -9,7 +9,7 @@ import WealthPilotTab from './components/WealthPilotTab'
 import StockAnalysisTab from './components/StockAnalysisTab'
 import ConversationHistory from './components/ConversationHistory'
 import { useChatStore, type ResearchStage, type TabType } from './store'
-import { fundQAStream, researchStream, wealthAdvisorStream, wealthKBStream, agentChatStream, getWorkspaceAccess, loadThreadMessages, ACCESS_CHANGED, type ChatStreamHandlers, type WorkspaceAccess } from './api'
+import { fundQAStream, researchStream, wealthAdvisorStream, wealthKBStream, agentChatStream, getWorkspaceAccess, loadThreadMessages, getWealthWorkspaceAgent, ACCESS_CHANGED, type ChatStreamHandlers, type WorkspaceAccess } from './api'
 import { useKeyboardShortcuts } from './hooks/useKeyboardShortcuts'
 import useTypewriter from './hooks/useTypewriter'
 
@@ -44,6 +44,9 @@ export default function App() {
   const [accessError, setAccessError] = useState(false)
   const allowedTabs = getAllowedTabs(access)
   const [historyOpen, setHistoryOpen] = useState(false)
+  const [piAgentId, setPiAgentId] = useState<string>()
+  const [workspaceAgentLoading, setWorkspaceAgentLoading] = useState(false)
+  const piSession = useRef<{ agentId: string; id: string } | undefined>(undefined)
 
   // 打字机播放：SSE 流式回答逐字展示，播放完成后提交完整消息
   const typewriter = useTypewriter({
@@ -57,6 +60,7 @@ export default function App() {
   // 核心发送逻辑
   const executeSend = useCallback(
     async (message: string) => {
+      if (activeTab === 'agent' && !piAgentId) return
       if (abortRef.current) {
         abortRef.current.abort()
       }
@@ -160,12 +164,13 @@ export default function App() {
           }))
           try {
             await agentChatStream(
+              piAgentId!,
               message,
-              threadId,
+              piSession.current?.agentId === piAgentId && piSession.current?.id === threadId ? threadId : undefined,
               {
                 onSession: (sid) => {
-                  // 服务端确认的会话ID（首次为服务端生成，后续与 threadId 一致）
-                  if (isCurrent() && sid && sid !== threadId) {
+                  if (isCurrent() && sid) {
+                    piSession.current = { agentId: piAgentId!, id: sid }
                     useChatStore.setState({ threadId: sid })
                   }
                 },
@@ -266,7 +271,7 @@ export default function App() {
         }
       }
     },
-    [activeTab, customerId, threadId, researchIndustry, researchHorizon,
+    [activeTab, customerId, threadId, piAgentId, researchIndustry, researchHorizon,
      addMessage, setLoading, setStreaming, setResearchStages, updateResearchStage,
      updateMessage,
      typewriter.begin, typewriter.append, typewriter.finish, typewriter.cancel, typewriter.idle],
@@ -275,11 +280,11 @@ export default function App() {
   // 发送新消息
   const handleSend = useCallback(
     (message: string) => {
-      if (!access?.tabs.includes(activeTab)) return
+      if (!access?.tabs.includes(activeTab) || (activeTab === 'agent' && !piAgentId)) return
       addMessage({ role: 'user', content: message })
       executeSend(message)
     },
-    [access, activeTab, addMessage, executeSend],
+    [access, activeTab, piAgentId, addMessage, executeSend],
   )
 
   // 停止生成
@@ -319,6 +324,17 @@ export default function App() {
         else handleStop()
         setAccess(result)
         setAccessError(false)
+        if (authorized.includes('agent')) {
+          setWorkspaceAgentLoading(true)
+          const agent = await getWealthWorkspaceAgent(controller.signal).catch(() => undefined)
+          if (!controller.signal.aborted) {
+            setPiAgentId(agent?.id)
+            setWorkspaceAgentLoading(false)
+          }
+        } else {
+          setPiAgentId(undefined)
+          setWorkspaceAgentLoading(false)
+        }
       } catch {
         if (!controller.signal.aborted) {
           handleStop()
@@ -358,7 +374,7 @@ export default function App() {
   const handleSelectThread = useCallback(
     async (threadId: string, tabType: string) => {
       const tab = allowedTabs.find((item) => item === tabType)
-      if (!tab) return
+      if (!tab || tab === 'agent') return
       try {
         const msgs = await loadThreadMessages(threadId)
         selectTab(tab)
@@ -420,7 +436,11 @@ export default function App() {
         showHistory={showHistory}
         onOpenHistory={() => setHistoryOpen(true)}
       />
-      {activeTab === 'wealth-pilot' ? (
+      {activeTab === 'agent' && !piAgentId ? (
+        <div role="status" className="grid flex-1 place-items-center text-text-primary">
+          {workspaceAgentLoading ? '正在连接投顾助手…' : '投顾助手暂不可用，请联系管理员'}
+        </div>
+      ) : activeTab === 'wealth-pilot' ? (
         <WealthPilotTab />
       ) : activeTab === 'stock-analysis' && allowedTabs.includes('stock-analysis') ? (
         <StockAnalysisTab />

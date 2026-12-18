@@ -52,7 +52,7 @@ interface ModelOptions {
 export async function resolveWealthModel(options: ModelOptions) {
   const runtime = await getModelRuntime();
   const fingerprint = createHash('sha256')
-    .update(JSON.stringify([options.model, options.baseUrl, options.parameters]))
+    .update(JSON.stringify([options.model, options.baseUrl, options.parameters, options.apiKey]))
     .digest('hex').slice(0, 16);
   const provider = `lumina-${options.providerId}-${fingerprint}`;
   const maxTokens = options.parameters.maxTokens ?? options.parameters.max_tokens

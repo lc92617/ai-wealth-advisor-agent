@@ -9,10 +9,12 @@ import {
   type RuntimeActor,
   type RuntimeResult,
 } from '../lumina-runtime.js';
+import { listPiConversations, listPiMessages } from '../lumina-turn-store.js';
 import { encodeSse, PiEventConverter, type AgentSseEvent } from '../sse.js';
 
-function actor(req: Request): RuntimeActor {
+function actor(req: Request, agentId: string): RuntimeActor {
   return {
+    agentId,
     tenantId: req.get('X-Tenant-Id') ?? '',
     userId: req.get('X-User-Id') ?? '',
     tabs: req.get('X-Wealth-Advisor-Tabs')?.split(',') ?? [],
@@ -22,13 +24,14 @@ function actor(req: Request): RuntimeActor {
 function runtimeError(res: Response, error: unknown) {
   const status = error instanceof LuminaRuntimeError ? error.statusCode : 503;
   const detail = status === 409 ? '会话正在生成'
+    : status === 400 ? '会话 ID 格式错误'
     : status === 404 ? '会话不存在，或投顾 Prompt 尚未发布'
-    : status === 403 ? '没有访问此投顾会话的权限' : 'Lumina 投顾服务暂不可用';
-  res.status(status).json({ detail });
+    : status === 403 ? '投顾 Agent 不可用或没有访问权限' : 'Lumina 投顾服务暂不可用';
+  res.status(status).json({ detail: error instanceof LuminaRuntimeError ? error.userMessage ?? detail : detail });
 }
 
-export async function runLuminaChat(req: Request, res: Response, message: string, conversationId?: string) {
-  const identity = actor(req);
+export async function runLuminaChat(req: Request, res: Response, agentId: string, message: string, conversationId?: string) {
+  const identity = actor(req, agentId);
   let turn;
   try {
     turn = await beginTurn(identity, message, conversationId);
@@ -151,10 +154,21 @@ export async function runLuminaChat(req: Request, res: Response, message: string
   }
 }
 
-export async function stopLuminaChat(req: Request, res: Response, conversationId: string) {
+export async function stopLuminaChat(req: Request, res: Response, agentId: string, conversationId: string) {
   try {
-    const stopped = await cancelTurn(actor(req), conversationId);
+    const stopped = await cancelTurn(actor(req, agentId), conversationId);
     res.json({ stopped });
+  } catch (error) {
+    runtimeError(res, error);
+  }
+}
+
+export async function readLuminaHistory(req: Request, res: Response, agentId: string, conversationId?: string) {
+  try {
+    const identity = actor(req, agentId);
+    res.json(conversationId
+      ? await listPiMessages(identity, conversationId)
+      : await listPiConversations(identity));
   } catch (error) {
     runtimeError(res, error);
   }

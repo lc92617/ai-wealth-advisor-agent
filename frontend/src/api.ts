@@ -367,6 +367,14 @@ export async function wealthAdvisorStream(
 /** 智能体服务基础地址（nginx 代理 /wealth-advisor/api/agent → agent-server） */
 const AGENT_API_BASE = `${import.meta.env.BASE_URL}api/agent`
 
+const WEALTH_WORKSPACE_AGENT_KEY = 'wealth-workbench'
+
+export async function getWealthWorkspaceAgent(signal: AbortSignal): Promise<{ id: string }> {
+  const res = await authorizedFetch(`${AGENT_API_BASE}/workspace-agent/${WEALTH_WORKSPACE_AGENT_KEY}`, { signal })
+  if (!res.ok) throw new Error('暂时无法读取工作台 Agent')
+  return res.json()
+}
+
 /** 智能体 SSE 事件回调 */
 export interface AgentStreamHandlers {
   /** 会话确认（服务端返回 session_id，用于多轮上下文） */
@@ -385,6 +393,7 @@ export interface AgentStreamHandlers {
  * 服务端 error 事件与 HTTP 错误以 throw 上报；done 事件正常返回
  */
 export async function agentChatStream(
+  agentId: string,
   message: string,
   sessionId?: string,
   handlers?: AgentStreamHandlers,
@@ -401,7 +410,7 @@ export async function agentChatStream(
     const response = await authorizedFetch(`${AGENT_API_BASE}/chat`, {
       method: 'POST',
       headers: getHeaders(),
-      body: JSON.stringify({ message, session_id: sessionId || undefined }),
+      body: JSON.stringify({ agent_id: agentId, message, session_id: sessionId || undefined }),
       signal: controller.signal,
     })
     if (!response.ok) {
