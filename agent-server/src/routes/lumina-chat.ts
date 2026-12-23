@@ -1,15 +1,16 @@
 import type { Request, Response } from 'express';
+import { logRuntimeFailure, LuminaRuntimeError } from '../lumina-metadata.js';
 import {
   beginTurn,
   cancelTurn,
   commitTurn,
   createManagedSession,
   isTurnCancelled,
-  LuminaRuntimeError,
   type RuntimeActor,
   type RuntimeResult,
 } from '../lumina-runtime.js';
 import { listPiConversations, listPiMessages } from '../lumina-turn-store.js';
+import { logger } from '../logger.js';
 import { encodeSse, PiEventConverter, type AgentSseEvent } from '../sse.js';
 
 function actor(req: Request, agentId: string): RuntimeActor {
@@ -21,7 +22,8 @@ function actor(req: Request, agentId: string): RuntimeActor {
   };
 }
 
-function runtimeError(res: Response, error: unknown) {
+function runtimeError(res: Response, error: unknown, fields: Record<string, unknown>) {
+  logRuntimeFailure('http', '投顾接口请求失败', fields, error);
   const status = error instanceof LuminaRuntimeError ? error.statusCode : 503;
   const detail = status === 409 ? '会话正在生成'
     : status === 400 ? '会话 ID 格式错误'
@@ -36,11 +38,14 @@ export async function runLuminaChat(req: Request, res: Response, agentId: string
   try {
     turn = await beginTurn(identity, message, conversationId);
   } catch (error) {
-    runtimeError(res, error);
+    runtimeError(res, error, { agentId, conversationId });
     return;
   }
 
   const { context } = turn;
+  const turnFields = {
+    tenantId: identity.tenantId, userId: identity.userId, agentId, conversationId: context.conversationId, turnId: context.turnId,
+  };
 
   res.writeHead(200, {
     'Content-Type': 'text/event-stream; charset=utf-8',
@@ -66,7 +71,9 @@ export async function runLuminaChat(req: Request, res: Response, agentId: string
   function abort() {
     if (finished || cancelled) return;
     cancelled = true;
-    void session?.abort().catch(() => {});
+    void session?.abort().catch((error: unknown) => {
+      logger.warn('chat', '中止会话失败', { turnId: context.turnId }, error);
+    });
   }
   res.on('close', abort);
   const interval = setInterval(async () => {
@@ -107,6 +114,12 @@ export async function runLuminaChat(req: Request, res: Response, agentId: string
         }
       }
       for (const frame of converter.convert(event)) {
+        if (frame.event === 'tool_result' && frame.is_error) {
+          logger.warn('chat.tool', '工具执行失败', { turnId: context.turnId, tool: frame.name, toolCallId: frame.tool_call_id, preview: frame.preview });
+        }
+        if (frame.event === 'error') {
+          logger.warn('chat', '模型调用返回错误', { turnId: context.turnId, reason: frame.error });
+        }
         if (frame.event === 'done') continue;
         if (frame.event === 'content_delta') result.answer += frame.delta;
         if (frame.event === 'message_end') {
@@ -121,6 +134,10 @@ export async function runLuminaChat(req: Request, res: Response, agentId: string
       }
     });
     if (!cancelled) await session.prompt(message);
+    if (!cancelled && lastStopReason !== 'stop') {
+      // 模型返回 error / aborted / length 等非正常结束时记录，便于排查"无回答"问题。
+      logger.warn('chat', '本轮未正常结束', { ...turnFields, stopReason: lastStopReason ?? 'none' });
+    }
     if (!cancelled && lastStopReason === 'stop') {
       result.status = 'COMPLETED';
       const checkpoint = { runtime: 'pi', version: 1, entries: session.sessionManager.getEntries() } as const;
@@ -128,7 +145,10 @@ export async function runLuminaChat(req: Request, res: Response, agentId: string
         result.checkpoint = checkpoint;
       }
     }
-  } catch {
+  } catch (error) {
+    // 客户端断开后主动 abort 会令 prompt 以拒绝结束，不属于服务异常。
+    if (cancelled) logger.info('chat', '客户端已断开，本轮中止', turnFields);
+    else logger.error('chat', '投顾执行失败', { ...turnFields, model: turn.metadata.model }, error);
     write({ event: 'error', error: '投顾执行失败' });
   } finally {
     finished = true;
@@ -146,7 +166,8 @@ export async function runLuminaChat(req: Request, res: Response, agentId: string
         if (!(error instanceof LuminaRuntimeError) || error.statusCode < 500) throw error;
         return commitTurn(identity, context, result);
       });
-    } catch {
+    } catch (error) {
+      logger.error('chat', '本轮结果保存失败', turnFields, error);
       write({ event: 'error', error: '本轮结果保存失败' });
     }
     write({ event: 'done' });
@@ -159,7 +180,7 @@ export async function stopLuminaChat(req: Request, res: Response, agentId: strin
     const stopped = await cancelTurn(actor(req, agentId), conversationId);
     res.json({ stopped });
   } catch (error) {
-    runtimeError(res, error);
+    runtimeError(res, error, { agentId, conversationId });
   }
 }
 
@@ -170,6 +191,6 @@ export async function readLuminaHistory(req: Request, res: Response, agentId: st
       ? await listPiMessages(identity, conversationId)
       : await listPiConversations(identity));
   } catch (error) {
-    runtimeError(res, error);
+    runtimeError(res, error, { agentId, conversationId });
   }
 }

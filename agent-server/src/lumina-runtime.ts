@@ -1,4 +1,5 @@
 import { SessionManager } from '@earendil-works/pi-coding-agent';
+import { logger } from './logger.js';
 import { buildLuminaTools } from './lumina-tools.js';
 import { loadMetadata, modelKey } from './lumina-metadata.js';
 import { createWealthAgentSession, resolveWealthModel } from './pi-session.js';
@@ -18,7 +19,10 @@ export async function beginTurn(actor: RuntimeActor, message: string, conversati
     }, { signal });
     toolUsage.input += Math.max(answer.usage.input, answer.usage.totalTokens - answer.usage.output);
     toolUsage.output += answer.usage.output;
-    if (answer.stopReason === 'error' || answer.stopReason === 'aborted') throw new Error('工具模型调用失败');
+    if (answer.stopReason === 'error' || answer.stopReason === 'aborted') {
+      logger.warn('tool.llm', '工具内模型调用失败', { stopReason: answer.stopReason, reason: answer.errorMessage });
+      throw new Error('工具模型调用失败');
+    }
     return answer.content.filter(block => block.type === 'text').map(block => block.text).join('\n');
   });
   const context = await openConversationTurn(actor, message, metadata, tools.toolNames, conversationId);

@@ -2,7 +2,8 @@ import { randomUUID } from 'node:crypto';
 import type { FileEntry } from '@earendil-works/pi-coding-agent';
 import type { PoolConnection, RowDataPacket } from 'mysql2/promise';
 import { config } from './config.js';
-import { getLuminaPool, LuminaRuntimeError, type AgentMetadata } from './lumina-metadata.js';
+import { logger } from './logger.js';
+import { getLuminaPool, logRuntimeFailure, LuminaRuntimeError, type AgentMetadata } from './lumina-metadata.js';
 
 export interface RuntimeActor {
   agentId: string;
@@ -71,6 +72,7 @@ async function inTransaction<T>(actor: RuntimeActor, operation: (connection: Poo
     return result;
   } catch (error) {
     await connection?.rollback().catch(() => connection?.destroy());
+    logRuntimeFailure('turn.db', '会话轮次数据库操作失败', { tenantId: actor.tenantId, agentId: actor.agentId }, error);
     if (error instanceof LuminaRuntimeError) throw error;
     throw new LuminaRuntimeError(503);
   } finally {
@@ -109,6 +111,7 @@ function readCheckpoint(value: TurnRow['checkpoint'] | undefined): RuntimeCheckp
   try {
     state = typeof value === 'string' ? JSON.parse(value) : value ?? undefined;
   } catch {
+    logger.warn('turn.db', '历史轮次 checkpoint 解析失败，按无快照处理');
     return undefined;
   }
   return state?.runtime === 'pi' && state.version === 1 && Array.isArray(state.entries) ? state : undefined;
@@ -251,6 +254,7 @@ export async function isTurnCancelled(actor: RuntimeActor, context: RuntimeConte
     if (!turn) throw new LuminaRuntimeError(404);
     return turn.status !== 'RUNNING' || !turn.live;
   } catch (error) {
+    logRuntimeFailure('turn.db', '查询轮次取消状态失败', { turnId: context.turnId }, error);
     if (error instanceof LuminaRuntimeError) throw error;
     throw new LuminaRuntimeError(503);
   }

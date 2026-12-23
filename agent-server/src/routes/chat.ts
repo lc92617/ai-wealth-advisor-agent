@@ -1,6 +1,6 @@
 import { Router } from 'express';
 import { requireAgentAccess } from '../gateway-access.js';
-import { getWorkspaceAgent, LuminaRuntimeError } from '../lumina-metadata.js';
+import { getWorkspaceAgent, logRuntimeFailure, LuminaRuntimeError } from '../lumina-metadata.js';
 import { readLuminaHistory, runLuminaChat, stopLuminaChat } from './lumina-chat.js';
 
 const MAX_MESSAGE_CHARS = 32_000;
@@ -17,6 +17,7 @@ export function createAgentRouter(): Router {
     try {
       res.json(await getWorkspaceAgent(req.params.key));
     } catch (error) {
+      logRuntimeFailure('http', '读取工作台 Agent 失败', { key: req.params.key }, error);
       const status = error instanceof LuminaRuntimeError ? error.statusCode : 503;
       res.status(status).json({ detail: status === 404 ? '财富工作台 Agent 未启用' : '暂时无法读取工作台 Agent' });
     }

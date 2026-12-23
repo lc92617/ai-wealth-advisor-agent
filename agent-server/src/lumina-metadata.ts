@@ -1,6 +1,7 @@
 import { createDecipheriv, createHash } from 'node:crypto';
 import mysql, { type Pool, type PoolConnection, type RowDataPacket } from 'mysql2/promise';
 import { config } from './config.js';
+import { logger } from './logger.js';
 import type { ToolDefinition } from './lumina-tools.js';
 
 interface AgentRow extends RowDataPacket {
@@ -46,6 +47,20 @@ export class LuminaRuntimeError extends Error {
   }
 }
 
+/**
+ * 记录运行时请求失败：非 LuminaRuntimeError 属于未预期异常（error），
+ * LuminaRuntimeError 5xx 属于配置或上游故障（warn），4xx 为预期内的业务拒绝，不记录。
+ */
+export function logRuntimeFailure(scope: string, message: string, fields: Record<string, unknown>, error: unknown): void {
+  if (error instanceof LuminaRuntimeError) {
+    if (error.statusCode >= 500) {
+      logger.warn(scope, message, { ...fields, status: error.statusCode, reason: error.userMessage ?? '上游暂不可用' });
+    }
+    return;
+  }
+  logger.error(scope, message, fields, error);
+}
+
 let luminaPool: Pool | undefined;
 export function getLuminaPool(): Pool {
   const { host, port, user, password, database, tls } = config.luminaDb;
@@ -75,20 +90,24 @@ export async function checkLuminaDatabase(): Promise<boolean> {
     await getLuminaPool().query('SELECT memory_ready_at FROM lumina_pi_runtime_turn LIMIT 0');
     await getLuminaPool().query('SELECT content FROM lumina_long_term_memory LIMIT 0');
     return true;
-  } catch {
+  } catch (error) {
+    logger.warn('db', 'Lumina 数据库健康检查失败', {}, error);
     return false;
   }
 }
 
 function providerUrl(raw: string | null): string {
+  // 仅记录原因，不输出地址本身，避免凭据类信息进入日志。
   if (!raw) throw new LuminaRuntimeError(503);
   let url: URL;
   try {
     url = new URL(raw);
   } catch {
+    logger.warn('metadata', '模型 base_url 配置无法解析');
     throw new LuminaRuntimeError(503);
   }
   if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) {
+    logger.warn('metadata', '模型 base_url 配置无效', { protocol: url.protocol });
     throw new LuminaRuntimeError(503);
   }
   return url.href.replace(/\/+$/, '');
@@ -186,6 +205,7 @@ export async function loadMetadata(tenantId: string, agentId: string, pool = get
     return result;
   } catch (err) {
     await connection?.rollback().catch(() => connection?.destroy());
+    logRuntimeFailure('metadata', '读取 Agent 运行配置失败', { tenantId, agentId }, err);
     if (err instanceof LuminaRuntimeError) throw err;
     throw new LuminaRuntimeError(503);
   } finally {
@@ -247,7 +267,8 @@ export function modelKey({ encryptedApiKey }: AgentMetadata): string {
     decipher.setAuthTag(encrypted.subarray(-16));
     const plaintext = Buffer.concat([decipher.update(encrypted.subarray(12, -16)), decipher.final()]).toString('utf8');
     if (plaintext.trim()) return plaintext;
-  } catch {
+  } catch (error) {
+    logger.warn('metadata', '模型凭据解密失败，请检查 Lumina 与 agent-server 的加密密钥', {}, error);
     throw new LuminaRuntimeError(503, '模型凭据解密失败，请检查 Lumina 与 agent-server 的加密密钥');
   }
   throw new LuminaRuntimeError(503, '模型凭据为空');

@@ -4,6 +4,7 @@ import { SSEClientTransport } from '@modelcontextprotocol/sdk/client/sse.js';
 import { defineTool } from '@earendil-works/pi-coding-agent';
 import type { TSchema } from 'typebox';
 import { config } from './config.js';
+import { logger } from './logger.js';
 
 export interface ToolDefinition {
   name: string;
@@ -80,7 +81,9 @@ async function callMcp(settings: ToolConfig, args: Record<string, unknown>, sign
   try {
     try {
       await client.connect(new StreamableHTTPClientTransport(url, { requestInit }), { signal, timeout: config.mcpConnectTimeoutMs });
-    } catch (err) {
+    } catch (error) {
+      // 仅支持 SSE 传输的数据源会在首次握手时失败，属正常回退路径。
+      logger.info('tool.mcp', 'Streamable HTTP 连接失败，回退 SSE', { tool: settings.tool, origin: url.origin }, error);
       await client.close().catch(() => {});
       signal.throwIfAborted();
       client = new Client({ name: 'lumina-pi', version: '1.0.0' });
@@ -184,13 +187,20 @@ async function callFinance(settings: ToolConfig, query: string, signal: AbortSig
     })) target.searchParams.set(key, value);
     try {
       const response = await fetch(target, { headers: auth, signal, redirect: 'error' });
-      if (!response.ok) return '';
+      if (!response.ok) {
+        logger.warn('tool.flow', '金融数据源响应异常', { flowId, status: response.status });
+        return '';
+      }
       const payload = await response.json() as { code?: number; data?: string | { text?: string } };
-      if (payload.code !== 0 || !payload.data) return '';
+      if (payload.code !== 0 || !payload.data) {
+        logger.warn('tool.flow', '金融数据源未返回数据', { flowId, code: payload.code });
+        return '';
+      }
       const value = typeof payload.data === 'string' ? payload.data : payload.data.text ?? JSON.stringify(payload.data);
       return value.trim().slice(0, 4000);
-    } catch {
+    } catch (error) {
       signal.throwIfAborted();
+      logger.warn('tool.flow', '金融数据源请求失败', { flowId }, error);
       return '';
     }
   }
@@ -269,9 +279,12 @@ export function buildLuminaTools(
         if (source) {
           try {
             evidence = await execute(source, { query }, signal, [...chain, tool.name]);
-          } catch (err) {
+          } catch (error) {
             signal.throwIfAborted();
-            if (step.requireSource) throw err;
+            logger.warn('tool.workflow', '步骤数据源获取失败', {
+              tool: tool.name, step: step.output, source: step.source, required: Boolean(step.requireSource),
+            }, error);
+            if (step.requireSource) throw error;
           }
         }
         if (!evidence && step.requireSource) throw new Error('缺少已授权的知识库资料');

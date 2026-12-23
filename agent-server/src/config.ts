@@ -2,6 +2,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseEnv } from 'node:util';
+import { logger } from './logger.js';
 
 // ========== 加载 .env（本地开发 / 容器挂载场景） ==========
 // 优先级：非空环境变量（docker-compose 注入） > .env 文件 > 代码默认值
@@ -20,8 +21,8 @@ for (const envPath of envCandidates) {
     for (const [key, value] of Object.entries(parsed)) {
       if (!process.env[key]) process.env[key] = value;
     }
-  } catch {
-    // .env 解析失败时忽略，沿用环境变量
+  } catch (error) {
+    logger.warn('config', '.env 解析失败，沿用环境变量', { file: envPath }, error);
   }
 }
 
