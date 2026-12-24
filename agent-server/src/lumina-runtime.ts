@@ -31,6 +31,21 @@ export async function beginTurn(actor: RuntimeActor, message: string, conversati
 
 type ManagedTurn = Awaited<ReturnType<typeof beginTurn>>;
 
+const TIME_ZONE = 'Asia/Shanghai';
+
+/** 生成当前时间锚点（精确到时分秒），避免模型在回答相对时间问题时凭记忆猜测。 */
+export function currentTimeSection(now = new Date()): string {
+  const parts = new Intl.DateTimeFormat('zh-CN', {
+    timeZone: TIME_ZONE,
+    year: 'numeric', month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit', second: '2-digit',
+    hourCycle: 'h23', weekday: 'long',
+  }).formatToParts(now);
+  const value = (type: Intl.DateTimeFormatPartTypes) => parts.find(part => part.type === type)?.value ?? '';
+  const stamp = `${value('year')}-${value('month')}-${value('day')} ${value('hour')}:${value('minute')}:${value('second')}`;
+  return `\n\n## 时间基准\n当前时间：${stamp}（${value('weekday')}，${TIME_ZONE} / UTC+8）。涉及「今天」「现在」「最新」「近期」等相对时间的问题，以此时间为准，不要凭记忆猜测。`;
+}
+
 export function createManagedSession({ context, metadata, resolved, tools }: ManagedTurn) {
   const sessionManager = SessionManager.inMemory(process.cwd(), undefined, context.checkpoint?.entries);
   for (const item of context.history) {
@@ -56,7 +71,7 @@ export function createManagedSession({ context, metadata, resolved, tools }: Man
   const memorySection = context.memories.length ? '\n\n以下是历史偏好供参考：\n' + context.memories.join('\n') : '';
   return createWealthAgentSession({
     sessionManager,
-    prompt: metadata.prompt + toolSection + memorySection,
+    prompt: metadata.prompt + toolSection + memorySection + currentTimeSection(),
     resolved,
     tools,
   });
